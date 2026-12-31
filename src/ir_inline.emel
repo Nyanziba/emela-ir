@@ -217,7 +217,7 @@ fn inline_all(program: Program, limits: Limits, target: Target, entry: String) -
         is_cyclic = Table.contains(order.cyclic, name)
         is_taken_apart = takes_apart && is_cyclic && SelfRec.is_candidate(f)
         limits = if is_cyclic && takes_apart { in_recursion(cx.limits) } else { cx.limits }
-        g = improved(Context(limits:, ..cx), f, s, is_cyclic, is_taken_apart)
+        g = improved(Context(limits:, ..cx), f, s, is_cyclic, is_taken_apart, target)
         places = number_in(order.places, name)
         (g, ends) = if places > 1 && !is_cyclic { with_ends_apart(cx, g) } else { (g, []) }
         (functions, infos) = List.fold(ends, from: (program.functions, cx.infos), f: |acc, end| {
@@ -231,7 +231,7 @@ fn inline_all(program: Program, limits: Limits, target: Target, entry: String) -
       }
       (None, Some(s)) -> Table.get(program.consts, name) match {
         Some(c) -> {
-          c = improved(cx, c, s, False, False).f
+          c = improved(cx, c, s, False, False, target).f
           consts = if is_constant(c.body) {
             Table.insert(cx.consts, name, c.body)
           } else {
@@ -280,7 +280,7 @@ const MOST_LOCALS = 3000
 
 ## The function with calls and known values gone. `is_taken_apart` is whether `SelfRec` has to be
 ## able to take it apart afterwards too.
-fn improved(cx: Context, f: CoreFn, s: Survey, is_cyclic: Bool, is_taken_apart: Bool) -> Improved {
+fn improved(cx: Context, f: CoreFn, s: Survey, is_cyclic: Bool, is_taken_apart: Bool, target: Target) -> Improved {
   (source, s) = if is_cyclic && !is_taken_apart { as_loop(f, s) } else { (f, s) }
   if !has_chance(cx, s) {
     as_it_is(cx, source, s)
@@ -293,7 +293,7 @@ fn improved(cx: Context, f: CoreFn, s: Survey, is_cyclic: Bool, is_taken_apart: 
       body = IrTrees.trees(made.params, IrOrder.late_changes(made.body))
       g = CoreFn(params: made.params, body:, ..f)
       after = IrReduce.survey(g.body)
-      reads = if after.has_unchecked { reads_after(source, g) } else { 0 }
+      reads = if after.has_unchecked { reads_after(source, g, target) } else { 0 }
       if reads >= 0 && (!is_taken_apart || SelfRec.is_candidate(g)) {
         Improved(g, after, made.is_end, reads)
       } else {
@@ -359,8 +359,8 @@ fn reads_in(f: CoreFn, s: Survey) -> Int {
 }
 
 ## The number of the reads without a proof in `g`, or -1 if something needs one that had it in `f`.
-fn reads_after(f: CoreFn, g: CoreFn) -> Int {
-  after = IrProof.search(g.body)
+fn reads_after(f: CoreFn, g: CoreFn, target: Target) -> Int {
+  after = IrProof.search_for(g.body, target)
   if !List.is_empty(after.wrong) || after.reads > 0 && after.reads > IrProof.search(f.body).reads {
     -1
   } else {

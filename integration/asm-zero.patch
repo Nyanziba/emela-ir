@@ -1,0 +1,118 @@
+--- a/src/arm_prims.emel
++++ b/src/arm_prims.emel
+@@ -256,6 +256,7 @@
+     ("Std.Bytes.slice_between", three(Routine("slice"))),
+     ("Std.Array.from_list", one(Routine("array"))),
+     ("$ir.array_copy", one(Routine("array_copy"))),
++    ("$ir.array_zero", one(Routine("array_zero"))),
+     ("$ir.array_fill", two(Routine("array_fill"))),
+   ]
+ }
+--- a/src/runtime.emel
++++ b/src/runtime.emel
+@@ -73,6 +73,7 @@
+     ("words_le_rev", WORDS_LE_REV),
+     ("byte_chunks", BYTE_CHUNKS),
+     ("array", ARRAY),
++    ("array_zero", ARRAY_ZERO),
+     ("array_fill", ARRAY_FILL),
+     ("array_copy", ARRAY_COPY),
+     ("from_cstr", FROM_CSTR),
+@@ -1223,6 +1224,37 @@
+     ldr x5 x5 2
+     strpost x2 x1 8
+     goto item
++  end:
++    leave
++  """
++
++## A fresh array of x0 zero words. The IR proved a positive count and a bounded byte size.
++const ARRAY_ZERO = """
++    enter 2
++    str x0 sp 0
++    str zr sp 1
++    lsli x0 x0 3
++    addi x0 x0 8
++    call allocate
++    ldr x2 sp 0
++    lsli x3 x2 32
++    mov x1 x0
++    strpost x3 x1 8
++    cmpi x2 4
++    if lo tail
++    dupq v0 zr
++    dupq v1 zr
++  block:
++    stpqpost v0 x1 32
++    subi x2 x2 4
++    cmpi x2 4
++    if hs block
++  tail:
++    ifzero x2 end
++  item:
++    strpost zr x1 8
++    subi x2 x2 1
++    ifnotzero x2 item
+   end:
+     leave
+   """
+--- a/src/x64_low.emel
++++ b/src/x64_low.emel
+@@ -859,6 +859,7 @@
+     ("$ir.array_set", Words(Set)),
+     ("$ir.share", Words(Share)),
+     ("$ir.share_if", Words(ShareIf)),
++    ("$ir.array_zero", Routine("array_zero")),
+     ("$ir.array_fill", Routine("array_fill")),
+     ("$ir.array_copy", Routine("array_copy")),
+     ("UInt.+", Two(Add, WORD)),
+--- a/src/x64_runtime.emel
++++ b/src/x64_runtime.emel
+@@ -68,6 +68,7 @@
+   RDX,
+   RSI,
+   RSP,
++  Raw,
+   STORE,
+   UCOMISD,
+   WIDE,
+@@ -158,6 +159,7 @@
+     written("words_le_rev", words_le_rev_code()),
+     written("byte_chunks", byte_chunks_code()),
+     written("array", array_code()),
++    written("array_zero", array_zero_code()),
+     written("array_fill", array_fill_code()),
+     written("array_copy", array_copy_code()),
+     written("from_cstr", from_cstr_code()),
+@@ -1173,6 +1175,31 @@
+   ]
+ }
+
++## A fresh array of rax zero words. No interior pointer is live across allocation.
++fn array_zero_code() -> List[Ins] {
++  [
++    sub64_ri(RSP, 16),
++    store64(RSP, 0, RAX),
++    store64_zero(RSP, 8),
++    shl64_ri(RAX, 3),
++    add64_ri(RAX, 8),
++    CallTo("allocate"),
++    load64(RCX, RSP, 0),
++    add64_ri(RSP, 16),
++    mov_rr(RDX, RAX),
++    mov_rr(RDI, RAX),
++    add64_ri(RDI, 8),
++    mov_rr(RAX, RCX),
++    shl64_ri(RAX, 32),
++    store64(RDX, 0, RAX),
++    xor32_rr(RAX, RAX),
++    # rep stosq writes exactly rcx words starting at rdi.
++    Raw([0xF3, 0x48, 0xAB]),
++    mov_rr(RAX, RDX),
++    ret(),
++  ]
++}
++
+ ## An Array with rcx times rax as its elements. It is empty if the number rcx is below one.
+ fn array_fill_code() -> List[Ins] {
+   l_sized = 0

@@ -55,6 +55,7 @@ pub fn both(first: ProgramMeta, second: ProgramMeta) -> ProgramMeta {
 # ---- Remarks ----
 
 pub enum RemarkKind {
+  FastPathAdopted
   FastPathDowngraded
   CopyInserted
   ApiHint
@@ -126,6 +127,7 @@ fn explain(reason: Reason) -> (String, String) {
 
 fn kind_name(k: RemarkKind) -> String {
   k match {
+    FastPathAdopted    -> "FastPathAdopted"
     FastPathDowngraded -> "FastPathDowngraded"
     CopyInserted       -> "CopyInserted"
     ApiHint            -> "ApiHint"

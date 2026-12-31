@@ -329,7 +329,7 @@ fn look_through(s: Survey, e: Core) -> Survey {
 
 ## True for an operation that `IrProof` has to look at.
 pub fn needs_proof(name: String) -> Bool {
-  name == "Std.Array.item_at" || name == "$ir.array_put"
+  name == "Std.Array.item_at" || name == "$ir.array_put" || name == "$ir.array_zero"
 }
 
 fn add(uses: Table[Int, Int], id: Int, n: Int) -> Table[Int, Int] {
@@ -1412,6 +1412,7 @@ fn operation(b: Build, name: String, args: List[Core]) -> (Tree, Build) {
         bind_known(b, Prim(name, args), facts)
       }
     }
+    ("$ir.array_zero", [Num(n), Num(_)]) -> bind_known(b, Prim(name, args), Elements(Num(n)))
     ("$ir.array_fill", [_, count]) -> symbol(b.facts, count) match {
       Num(n)     -> bind_known(b, Prim(name, args), Elements(Num(Int.max(n, 0))))
       Prim(_, _) -> bind_known(b, Prim(name, args), Elements(count))

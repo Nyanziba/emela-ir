@@ -1,5 +1,8 @@
 # The shared path between ShowLower and backend-specific argument packing.
+import Core
 import Core.{Program}
+import IrBulkFill
+import IrContract
 import IrFacts
 import IrFacts.{FactTable}
 import IrFusion
@@ -12,6 +15,8 @@ import IrShare
 import IrVerify
 import IrVerify.{VerifyError}
 import OptPolicy.{Policy}
+import Scope.{INT}
+import Table
 import Target.{Target}
 
 ## The metadata records decisions at the verification boundary, before inlining.
@@ -30,12 +35,46 @@ pub fn run(
   meta = IrMeta.both(fused.meta, optimized.meta)
   facts = if policy.optimize { IrFacts.harvest(source, meta) } else { IrFacts.empty() }
   () = IrVerify.verify_with_facts(source, optimized.program, meta, facts)
+  (lowered, fills, proofs) = IrBulkFill.lower(source, optimized.program, facts, target)
   remarks = if emit_remarks {
-    List.append(IrMeta.plan_remarks(meta), IrHints.hints(source))
+    List.flatten([IrMeta.plan_remarks(meta), IrBulkFill.remarks(fills), IrHints.hints(source)])
   } else {
     []
   }
-  inlined = IrInline.inline(optimized.program, policy, target, entry_name)
+  meta = IrMeta.both(meta, fills)
+  inlined = IrInline.inline(lowered, policy, target, entry_name)
   # The array ownership lowering is mandatory even with optional optimization off.
-  PipelineOutput(IrShare.mark(inlined, entry_name), meta, facts, remarks)
+  owned = IrShare.mark(inlined, entry_name)
+  verified = IrBulkFill.finish(source, optimized.program, owned, facts, target, proofs)
+  PipelineOutput(verified, meta, facts, remarks)
+}
+
+@test
+fn only_optimized_typed_repeat_sites_get_zero_fills() {
+  name = "Main.zeros"
+  repeat = |n| Core.CallFn("Std.Array.repeat", [INT], [Core.Num(0), Core.Num(n)], False)
+  f = Core.CoreFn(name, [], [], repeat(7), False, Table.empty())
+  library = IrContract.known_bodies(IrContract.ArrayRepeat)
+  fs = List.fold([f, ..library], from: Table.empty(), f: |t, g| Table.insert(t, g.name, g))
+  source = Program(fs, Table.empty())
+  check = |preset, target| {
+    policy = OptPolicy.derive(preset, target)
+    run(source, policy, target, name, True) escape { VerifyError(message:) -> panic(message) }
+  }
+  dev = check(OptPolicy.Dev, Target.Js)
+  assert IrFacts.live_count(dev.facts) == 0
+  assert IrMeta.plans_of(dev.meta, name) == []
+  assert Option.map(Table.get(dev.program.functions, name), |g| g.body) == Some(repeat(7))
+  targets = ["macos-arm64", "linux-arm64", "linux-x86_64", "js", "wasm"]
+  assert List.all(targets, |platform| {
+    target = Target.from_name(platform) match {
+      Some(t) -> t
+      None -> panic(platform)
+    }
+    result = check(OptPolicy.Balanced, target)
+    assert IrFacts.live_count(result.facts) == 1
+    assert IrMeta.plans_of(result.meta, name) == [IrMeta.FastPathPlan(IrContract.ArrayRepeat, IrMeta.Adopted)]
+    assert List.any(result.remarks, |r| r.pass == "IrBulkFill" && r.fn_symbol == name)
+    Option.map(Table.get(result.program.functions, name), |g| g.body) == Some(Core.Prim("$ir.array_zero", [Core.Num(7)]))
+  })
 }

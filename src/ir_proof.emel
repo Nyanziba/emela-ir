@@ -30,6 +30,8 @@ import Core.{
   Select,
   Seq,
 }
+import IrBuffer
+import Target.{Js, MacOsArm64, Target}
 import Scope.{INT}
 
 ## The number of the reads without a proof, and what is wrong.
@@ -50,13 +52,18 @@ type Facts(
   tests: List[(Int, Core)],
 )
 
+## Without a target, only accept lengths valid on every backend.
 pub fn search(e: Core) -> Found {
+  search_for(e, Js)
+}
+
+pub fn search_for(e: Core, target: Target) -> Found {
   loop go(work: [(e, Facts([], [], [], [], []))], found: Found(0, [])) {
     work match {
       [] -> found
       [(x, facts), ..rest] -> {
         found = x match {
-          Prim(name, args) -> judge(name, args, facts, found)
+          Prim(name, args) -> judge(name, args, facts, found, target)
           _                -> found
         }
         go(parts_with_facts(x, facts, rest), found)
@@ -65,18 +72,19 @@ pub fn search(e: Core) -> Found {
   }
 }
 
-fn judge(name: String, args: List[Core], facts: Facts, found: Found) -> Found {
+fn judge(name: String, args: List[Core], facts: Facts, found: Found, target: Target) -> Found {
   if name == "Std.Array.item_at" {
     if has_element(args, facts) { found } else { Found(reads: found.reads + 1, ..found) }
-  } else if !String.starts_with(name, "$ir.") || is_safe(name, args, facts) {
+  } else if !String.starts_with(name, "$ir.") || is_safe(name, args, facts, target) {
     found
   } else {
     Found(wrong: ["#{name} without a proof that it is safe", ..found.wrong], ..found)
   }
 }
 
-fn is_safe(name: String, args: List[Core], facts: Facts) -> Bool {
+fn is_safe(name: String, args: List[Core], facts: Facts, target: Target) -> Bool {
   args match {
+    [Num(n), Num(site)] where name == "$ir.array_zero" -> site >= 0 && IrBuffer.fits_zero_fill(target, n)
     [_]            -> name == "$ir.array_copy"
     [_, Num(n)] -> name match {
       "$ir.array_fill"           -> True
@@ -194,6 +202,9 @@ fn after_let(id: Int, value: Core, facts: Facts) -> Facts {
   value match {
     Prim("Std.Array.size", [Local(array)]) -> {
       Facts(sizes: [(array, Local(id)), ..facts.sizes], low: [id, ..facts.low], ..facts)
+    }
+    Prim("$ir.array_zero", [Num(n), Num(_)]) -> {
+      Facts(sizes: [(id, Num(n)), ..facts.sizes], hidden: [id, ..facts.hidden], ..facts)
     }
     Prim("$ir.array_fill", [_, size]) -> {
       Facts(sizes: [(id, size), ..facts.sizes], hidden: [id, ..facts.hidden], ..facts)
@@ -417,4 +428,18 @@ fn an_operation_without_a_check_needs_a_number_that_needs_none() {
   assert is_wrong(Prim("$ir.shl_in_range", [Local(0), Num(32)]))
   assert is_wrong(Prim("$ir.udiv_unchecked", [Local(0), NumU32(0)]))
   assert is_wrong(Prim("$ir.something_else", [Local(0), Num(1)]))
+}
+
+@test
+fn an_inlined_zero_fill_still_needs_a_bounded_literal_count() {
+  zero = |size| Prim("$ir.array_zero", [size, Num(0)])
+  assert is_wrong(Prim("$ir.array_zero", [Num(4)]))
+  assert is_wrong(zero(Num(33554433)))
+  assert search_for(zero(Num(33554433)), MacOsArm64).wrong == []
+  assert is_wrong(zero(Local(1)))
+  assert is_wrong(zero(Num(0)))
+  assert is_wrong(zero(Num(-1)))
+  assert is_wrong(zero(Num(268435455)))
+  assert is_proved(Let(0, zero(Num(4)), read(Num(3))))
+  assert !is_proved(Let(0, zero(Num(4)), read(Num(4))))
 }

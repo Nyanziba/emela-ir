@@ -539,6 +539,21 @@ fn rewrite_cases(
   }
 }
 
+# A replacement library can keep exactly the same body but declare the value
+# as Option[A]. Its type argument A alone would not identify an Int element.
+fn direct_repeat(g: Globals, name: String) -> Bool {
+  name == "Std.Array.repeat" && (Table.get(g.functions, name) match {
+    Some(f) -> (f.type_params, f.params) match {
+      ([a], [(_, value), (_, count)]) -> {
+        element = Con("'#{a.name}", [])
+        value == element && count == Con("Int.Int", []) && f.returns == Con("Std.Array.Array", [element])
+      }
+      _ -> False
+    }
+    None -> False
+  })
+}
+
 fn rewrite(
   types: Table[Int, Ty],
   subst: Table[String, Ty],
@@ -554,7 +569,14 @@ fn rewrite(
         (CallFn(mangled, [], nargs, can_fail), st2)
       } else {
         (name, st2) = for_types(types, subst, st1, False, name, type_args)
-        (CallFn(name, [], nargs, can_fail), st2)
+        # A zero word can also be an enum tag. Keep the resolved element type until
+        # the repeat call has passed the representation-dependent fill decision.
+        kept = if direct_repeat(st1.globals, name) {
+          List.map(type_args, |t| finalize_ty(types, subst, t))
+        } else {
+          []
+        }
+        (CallFn(name, kept, nargs, can_fail), st2)
       }
     }
     CallTrait(trait_name:, method_name:, self_ty:, type_args:, args:, can_fail:) -> {

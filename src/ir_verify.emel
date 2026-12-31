@@ -629,6 +629,9 @@ fn an_operation_on_an_array_needs_a_plan() {
   # A plan about text is about something else.
   assert has_problems(with_plan("Main.f", StringAppend, Adopted))
   assert !has_problems(with_plan("Main.f", ArrayMap, Adopted))
+  # Only IrBulkFill may introduce array_zero, after this verification boundary.
+  forged = fn_of(Prim("$ir.array_zero", [Num(4)]))
+  assert problems_of(None, forged, with_plan("Main.f", IrContract.ArrayRepeat, Adopted)) != []
 }
 
 @test

@@ -1,0 +1,295 @@
+# DRAFT 05.6 §2.4. A direct call with both literals still has its element type
+# and its library identity here. After inlining a plain array_fill might also
+# be the initialization of a map, a copy loop, or a repeat of an enum tag.
+import Core
+import Core.{CallFn, Con, Core, CoreFn, FloatVal, Local, Num, Prim, Program}
+import IrBuffer
+import IrBuffer.{Allocation, BufferRange, Bytes, PendingBufferRange, Write}
+import IrContract
+import IrContract.{ArrayRepeat}
+import IrFacts
+import IrFacts.{FactTable, Proved}
+import IrMeta
+import IrMeta.{Adopted, FastPathAdopted, FastPathPlan, OptRemark, ProgramMeta}
+import IrOpt
+import IrRepr
+import IrRepr.{ModuleReprTable, TypeLayout}
+import IrVerify.{VerifyError}
+import OptPolicy
+import Scope.{FLOAT, INT}
+import Table.{Table}
+import Target.{Js, MacOsArm64, Target}
+
+# This witness is private to the pass and cannot survive a change of program.
+type FreshRepeat(slot: TypeLayout, layouts: ModuleReprTable)
+
+fn fresh_repeat(
+  source: Program,
+  program: Program,
+  facts: FactTable,
+  target: Target,
+) -> Option[FreshRepeat] {
+  # Check the actual producer as well as the source contract. Only the direct
+  # allocation returns its own unaliased result, with no intervening use.
+  Table.get(program.functions, IrContract.declaration(ArrayRepeat)) match {
+    Some(CoreFn(_, _, [v, n], Prim("$ir.array_fill", [Local(x), Local(y)]), False, _)) where (
+      v == x && n == y && v != n && IrFacts.verdict(source, facts, ArrayRepeat) == Proved
+    ) -> {
+      (slot, layouts) = IrRepr.int_array_slot(target)
+      Some(FreshRepeat(slot, layouts))
+    }
+    _ -> None
+  }
+}
+
+# The producer takes no destination and returns the new array itself. There
+# is no opportunity for aliasing between its allocation and initialization.
+fn destination(w: FreshRepeat, site: Int, n: Int) -> Allocation {
+  width = if w.layouts.target == Js { 4 } else { 8 }
+  Allocation(site, site, True, n * width, width, w.slot.repr_id, Write)
+}
+
+fn checked(w: FreshRepeat, site: Int, n: Int, proof: BufferRange) -> Bool {
+  if !IrBuffer.fits_zero_fill(w.layouts.target, n) {
+    False
+  } else {
+    pending = PendingBufferRange(site, n, None, None)
+    dest = destination(w, site, n)
+    actual = Bytes(site, 0, dest.capacity, Write)
+    IrBuffer.verifies(w.layouts, pending, dest, None, proof, actual)
+      && IrBuffer.zero_fill_value(w.layouts, proof, Num(0))
+  }
+}
+
+fn adopt(w: FreshRepeat, site: Int, e: Core) -> Option[BufferRange] {
+  e match {
+    CallFn("Std.Array.repeat", [ty], [Num(0), Num(n)], False) where (
+      ty == INT && IrBuffer.fits_zero_fill(w.layouts.target, n)
+    ) -> {
+      pending = PendingBufferRange(site, n, None, None)
+      IrBuffer.materialize(w.layouts, pending, destination(w, site, n), Write, None) match {
+        Some(r) where checked(w, site, n, r) -> Some(r)
+        _ -> None
+      }
+    }
+    _ -> None
+  }
+}
+
+## The inliner can move, clone or drop a fill. Its second operand identifies
+## the original proof across those changes, never a shared runtime allocation.
+pub opaque type Proofs(next: Int, ranges: Table[Int, BufferRange])
+
+fn lower_all(
+  w: FreshRepeat,
+  fs: Table[String, CoreFn],
+  proofs: Proofs,
+  plans: Table[String, List[FastPathPlan]],
+) -> (Table[String, CoreFn], Proofs, Table[String, List[FastPathPlan]]) {
+  List.fold(Table.values(fs), from: (fs, proofs, plans), f: |(fs, before, plans), f| {
+    (body, after) = Core.rewrite(
+      f.body,
+      before,
+      enter: |e, st| adopt(w, st.next, e) match {
+        Some(r) -> {
+          op = Prim("$ir.array_zero", [Num(r.element_count), Num(st.next)])
+          (op, Proofs(st.next + 1, Table.set(st.ranges, st.next, r)))
+        }
+        None -> (e, st)
+      },
+      leave: |e, st| (e, st),
+    )
+    if after.next == before.next {
+      (fs, before, plans)
+    } else {
+      taken = List.map(List.range(before.next, after.next), |_| FastPathPlan(ArrayRepeat, Adopted))
+      (Table.insert(fs, f.name, CoreFn(body:, ..f)), after, Table.insert(plans, f.name, taken))
+    }
+  })
+}
+
+## Value verification has already rejected any array_zero in the input.
+pub fn lower(
+  source: Program,
+  program: Program,
+  facts: FactTable,
+  target: Target,
+) -> (Program, ProgramMeta, Proofs) {
+  empty = Proofs(0, Table.empty())
+  fresh_repeat(source, program, facts, target) match {
+    None -> (program, IrMeta.empty_program_meta(), empty)
+    Some(w) -> {
+      (fs, ps, plans) = lower_all(w, program.functions, empty, Table.empty())
+      (cs, ps, plans) = lower_all(w, program.consts, ps, plans)
+      (Program(fs, cs), ProgramMeta(plans), ps)
+    }
+  }
+}
+
+fn finish_all(
+  fs: Table[String, CoreFn],
+  w: Option[FreshRepeat],
+  ps: Proofs,
+) -> Table[String, CoreFn] fails VerifyError {
+  List.fold(Table.values(fs), from: fs, f: |fs, f| {
+    if Core.all_in(f.body, |e| e match {
+      Prim("$ir.array_zero", _) -> False
+      _ -> True
+    }) {
+      fs
+    } else {
+      (body, ok) = Core.rewrite(
+        f.body,
+        True,
+        enter: |e, ok| e match {
+          Prim("$ir.array_zero", [Num(n), Num(site)]) -> (w, Table.at(ps.ranges, site)) match {
+            (Some(w), Some(r)) where checked(w, site, n, r) -> (Prim("$ir.array_zero", [Num(n)]), ok)
+            _ -> (e, False)
+          }
+          Prim("$ir.array_zero", _) -> (e, False)
+          _ -> (e, ok)
+        },
+        leave: |e, ok| (e, ok),
+      )
+      if !ok {
+        fail VerifyError("#{f.name}: missing or stale proof of array_zero")
+      }
+      Table.insert(fs, f.name, CoreFn(body:, ..f))
+    }
+  })
+}
+
+## At the backend boundary recheck all surviving operations. Once the call
+## has been consumed, a missing proof is a compiler defect, not a retry.
+pub fn finish(
+  source: Program,
+  optimized: Program,
+  program: Program,
+  facts: FactTable,
+  target: Target,
+  proofs: Proofs,
+) -> Program fails VerifyError {
+  w = if proofs.next == 0 { None } else { fresh_repeat(source, optimized, facts, target) }
+  fs = finish_all(program.functions, w, proofs)
+  cs = finish_all(program.consts, w, proofs)
+  Program(fs, cs)
+}
+
+pub fn remarks(fills: ProgramMeta) -> List[OptRemark] {
+  List.map(Table.keys(fills.plans), |name| {
+    OptRemark(FastPathAdopted, "IrBulkFill", name, "Std.Array.repeat", "zero_fill", "", None)
+  })
+}
+
+# ---- Tests ----
+
+fn lower_one(source: Program, facts: FactTable, target: Target, e: Core) -> Core {
+  optimized = IrOpt.optimize(source, OptPolicy.derive(OptPolicy.Balanced, target))
+  fresh_repeat(source, optimized.program, facts, target) match {
+    Some(w) -> adopt(w, 0, e) match {
+      Some(r) -> Prim("$ir.array_zero", [Num(r.element_count)])
+      None -> e
+    }
+    None -> e
+  }
+}
+
+fn fixture() -> (Program, FactTable) {
+  fs = List.fold(IrContract.known_bodies(ArrayRepeat), from: Table.empty(), f: |t, f| {
+    Table.insert(t, f.name, f)
+  })
+  source = Program(fs, Table.empty())
+  plans = Table.insert(Table.empty(), "Std.Array.repeat", [FastPathPlan(ArrayRepeat, Adopted)])
+  (source, IrFacts.harvest(source, ProgramMeta(plans)))
+}
+
+fn repeat_of(value: Core, count: Core) -> Core {
+  CallFn("Std.Array.repeat", [INT], [value, count], False)
+}
+
+@test
+fn unproved_calls_keep_their_original_arguments_and_order() {
+  (source, facts) = fixture()
+  calls = [
+    repeat_of(Num(7), Num(4)),
+    repeat_of(Num(0), Local(0)),
+    repeat_of(Num(0), Num(-1)),
+    repeat_of(Num(0), Num(0)),
+    repeat_of(Num(0), Num(268435455)),
+    repeat_of(CallFn("Main.log", [], [], False), Num(3)),
+    CallFn("Std.Array.repeat", [], [Num(0), Num(3)], False),
+    CallFn("Std.Array.repeat", [Con("Option.Option", [INT])], [Num(0), Num(3)], False),
+    CallFn("Std.Array.repeat", [FLOAT], [FloatVal(-2147483647 - 1, 0), Num(3)], False),
+    CallFn("Std.Array.repeat", [FLOAT], [FloatVal(0, 0), Num(3)], False),
+    Prim("$ir.array_fill", [Num(0), Num(3)]),
+  ]
+  assert List.all(calls, |call| lower_one(source, facts, MacOsArm64, call) == call)
+}
+
+@test
+fn a_range_alone_cannot_replace_the_library() {
+  (source, facts) = fixture()
+  name = "Std.Array.repeat"
+  call = repeat_of(Num(0), Num(7))
+  other = CoreFn(name, [], [0, 1], Local(0), False, Table.empty())
+  changed = Program(Table.insert(source.functions, name, other), source.consts)
+  assert lower_one(source, IrFacts.empty(), MacOsArm64, call) == call
+  assert lower_one(source, IrFacts.invalidate(facts, name), MacOsArm64, call) == call
+  assert lower_one(changed, facts, MacOsArm64, call) == call
+  assert lower_one(source, facts, MacOsArm64, call) == Prim("$ir.array_zero", [Num(7)])
+}
+
+@test
+fn a_verified_declaration_does_not_authorize_a_reused_output() {
+  (source, facts) = fixture()
+  name = "Std.Array.repeat"
+  for_body = |body| {
+    f = CoreFn(name, [], [0, 1], body, False, Table.empty())
+    program = Program(Table.insert(source.functions, name, f), source.consts)
+    Option.is_some(fresh_repeat(source, program, facts, MacOsArm64))
+  }
+  assert !for_body(Local(0))
+  assert !for_body(Prim("$ir.array_copy", [Local(0)]))
+  assert !for_body(Prim("$ir.array_fill", [Local(1), Local(0)]))
+  assert for_body(Prim("$ir.array_fill", [Local(0), Local(1)]))
+}
+
+@test
+fn a_fill_must_fit_the_actual_slot_and_target() {
+  (source, facts) = fixture()
+  can_fill = |target, n| {
+    lower_one(source, facts, target, repeat_of(Num(0), Num(n))) == Prim("$ir.array_zero", [Num(n)])
+  }
+  assert can_fill(Js, 33554432)
+  assert !can_fill(Js, 33554433)
+  assert can_fill(MacOsArm64, 268435454)
+  assert !can_fill(MacOsArm64, 268435455)
+  (slot, layouts) = IrRepr.int_array_slot(MacOsArm64)
+  assert slot.size == 8 && slot.align == 8
+  short = TypeLayout(size: 4, align: 4, ..slot)
+  other = ModuleReprTable(layouts: Table.set(layouts.layouts, short.repr_id, short), ..layouts)
+  assert adopt(FreshRepeat(short, other), 4, repeat_of(Num(0), Num(7))) == None
+}
+
+@test
+fn a_surviving_fill_needs_its_site_count_target_and_live_contract() {
+  (source, facts) = fixture()
+  target = MacOsArm64
+  f = CoreFn("Main.f", [], [], repeat_of(Num(0), Num(7)), False, Table.empty())
+  optimized = IrOpt.optimize(source, OptPolicy.derive(OptPolicy.Balanced, target)).program
+  ready = Program(Table.insert(optimized.functions, f.name, f), Table.empty())
+  (_, _, ps) = lower(source, ready, facts, target)
+  op = |n, site| Prim("$ir.array_zero", [Num(n), Num(site)])
+  accepts = |e, t, facts| {
+    after = Program(Table.insert(Table.empty(), f.name, CoreFn(body: e, ..f)), Table.empty())
+    done = Some(finish(source, ready, after, facts, t, ps)) escape { VerifyError(_) -> None }
+    Option.is_some(done)
+  }
+  assert accepts(op(7, 0), target, facts)
+  assert accepts(Core.Seq(op(7, 0), op(7, 0)), target, facts)
+  assert !accepts(op(6, 0), target, facts)
+  assert !accepts(op(7, 1), target, facts)
+  assert !accepts(op(7, 0), Js, facts)
+  assert !accepts(op(7, 0), target, IrFacts.invalidate(facts, "Std.Array.repeat"))
+  assert !accepts(Prim("$ir.array_zero", [Num(7)]), target, facts)
+}

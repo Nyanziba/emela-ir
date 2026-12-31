@@ -12,7 +12,7 @@ import Mono.{type_key}
 import Scope.{CtorInfo, Globals, ImplInfo, TypeInfo, impl_key}
 import Syntax.{EnumKind, ErrorKind, Kind, RecordKind}
 import Table.{Table}
-import Target.{MacOsArm64, Target, Wasm}
+import Target.{Js, MacOsArm64, Target, Wasm}
 
 pub enum ReprKind {
   ReprScalar
@@ -140,6 +140,15 @@ fn scalar_builtin(name: String, size: Int, align: Int, niche: NicheInfo) -> Type
     fields: [],
     niche: niche,
   )
+}
+
+## The current selfhost stores an Int in a zero-extended word in an array.
+## JS uses element indices only, so the range there is in logical Int bytes.
+## Do not change the scalar layout of Int or assume the same encoding for Float.
+pub fn int_array_slot(target: Target) -> (TypeLayout, ModuleReprTable) {
+  width = if target == Js { 4 } else { 8 }
+  slot = scalar_builtin("Int.Int", width, width, NicheInfo(0, False))
+  register_layout(empty_repr_table(target), "Array[Int].slot", slot)
 }
 
 fn inline_sso_builtin(name: String, size: Int, align: Int) -> TypeLayout {

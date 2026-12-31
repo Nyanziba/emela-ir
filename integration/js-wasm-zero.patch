@@ -1,0 +1,104 @@
+--- a/src/js_prims.emel
++++ b/src/js_prims.emel
+@@ -116,6 +116,12 @@
+     "Std.Bytes.decode_valid_utf8" -> a
+     "Std.Array.from_list"         -> JsCode.call("$array_from_list", [a])
+     "Std.Array.size"              -> JsCode.member(JsCode.member(a, "f"), "length")
++    "$ir.array_zero" -> {
++      # A positive Int count in the dense range of the runtime's array_fill.
++      zero = JsCode.literal("0")
++      elements = JsCode.method(JsCode.call("Array", [a]), "fill", [zero])
++      JsCode.object([("t", zero), ("f", elements)])
++    }
+     "$ir.array_copy" -> {
+       elements = JsCode.with_trace(JsCode.method(JsCode.member(a, "f"), "slice", []), READS)
+       JsCode.object([("t", JsCode.literal("0")), ("f", elements)])
+--- a/src/wasm_code.emel
++++ b/src/wasm_code.emel
+@@ -72,6 +72,7 @@
+ pub const FN_SHARE = 27
+ pub const FN_CONST_OPEN = 28
+ pub const FN_CONST_FAILED = 29
++pub const FN_ARRAY_ZERO = 30
+
+ # ---- Numbers ----
+
+--- a/src/wasm_codegen.emel
++++ b/src/wasm_codegen.emel
+@@ -91,6 +91,7 @@
+   FN_ARRAY,
+   FN_ARRAY_COPY,
+   FN_ARRAY_FILL,
++  FN_ARRAY_ZERO,
+   FN_BOX,
+   FN_COMPARE,
+   FN_CONCAT,
+@@ -1697,6 +1698,7 @@
+     )
+     ("Float.to_bits", [a]) -> give(real_bits(gen(env, g, a, Real, False)), ULong, want, last)
+     ("$ir.array_fill", _) -> by_runtime(FN_ARRAY_FILL)
++    ("$ir.array_zero", [_]) -> by_runtime(FN_ARRAY_ZERO)
+     ("$ir.array_copy", _) -> by_runtime(FN_ARRAY_COPY)
+     ("String.concat", _) -> by_runtime(FN_CONCAT)
+     ("Std.Bytes.concat", _) -> by_runtime(FN_CONCAT)
+--- a/src/wasm_facts.emel
++++ b/src/wasm_facts.emel
+@@ -549,6 +549,7 @@
+     "Std.Bytes.slice_between"  -> True
+     "Std.Array.from_list"      -> True
+     "$ir.array_fill"           -> True
++    "$ir.array_zero"           -> True
+     "$ir.array_copy"           -> True
+     "$ir.array_set"            -> True
+     "Std.Process.arg_at"       -> True
+--- a/src/wasm_kinds.emel
++++ b/src/wasm_kinds.emel
+@@ -249,6 +249,7 @@
+     "$ir.array_put"              -> Signature([Address, Small, Word], Small)
+     "$ir.array_set"              -> Signature([Word, Small, Word], Word)
+     "$ir.array_fill"             -> Signature([Word, Small], Word)
++    "$ir.array_zero"             -> Signature([Small], Word)
+     "$ir.array_copy"             -> Signature([Word], Word)
+     "$ir.share"                  -> Signature([Word], Word)
+     "$ir.share_if"               -> Signature([Address, Word], Word)
+--- a/src/wasm_runtime.emel
++++ b/src/wasm_runtime.emel
+@@ -44,6 +44,7 @@
+   DATA_START,
+   FIRST_STACK,
+   FN_ARRAY_COPY,
++  FN_ARRAY_ZERO,
+   FN_COLLECT,
+   FN_COMPARE,
+   FN_CONST_FAILED,
+@@ -179,6 +180,7 @@
+   ("share", "v:i64 -> i64 | p:i32", SHARE),
+   ("const_open", "cell:i32 name:i64 -> i32", CONST_OPEN),
+   ("const_failed", "cell:i32 prefix:i64 -> | v:i64", CONST_FAILED),
++  ("array_zero", "n:i32 -> i64 | p:i32", ARRAY_ZERO),
+   # Only for the routines themselves.
+   ("ensure", "to:i32 -> i32 | need:i32 have:i32 step:i32", ENSURE),
+   ("taken", "size:i32 ->", TAKEN),
+@@ -843,6 +845,14 @@
+   p word
+ """
+
++## Verified Int repeats have a positive count and room for the header and n whole words.
++const ARRAY_ZERO = """
++  n 3 << 8 + 0L 0L 0L 0L take() p:= 0 i32!0
++  p n i32!4
++  p 8 + 0 n 3 << fill
++  p word
++"""
++
+ const ARRAY_COPY = """
+   a wrap i32@4 n:= 3 << 8 + a 0L 0L 0L take() p:= 0 i32!0
+   p n i32!4
+@@ -954,6 +964,7 @@
+   assert number("join") == Some(FN_JOIN)
+   assert number("of_chunks") == Some(FN_OF_CHUNKS)
+   assert number("array_copy") == Some(FN_ARRAY_COPY)
++  assert number("array_zero") == Some(FN_ARRAY_ZERO)
+   assert number("write") == Some(FN_WRITE)
+   assert number("div_zero") == Some(FN_DIV_ZERO)
+   assert number("const_failed") == Some(FN_CONST_FAILED)

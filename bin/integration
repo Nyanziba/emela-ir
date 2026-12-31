@@ -4,7 +4,7 @@ set -eu
 unset CDPATH
 
 usage() {
-  echo "usage: bin/integration [--target asm|js] [PATH_TO_EMELA_SELFHOST]"
+  echo "usage: bin/integration [--target asm|js|wasm|all] [PATH_TO_EMELA_SELFHOST]"
 }
 
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -12,7 +12,7 @@ target=asm
 case ${1-} in
   --help|-h) usage; exit 0 ;;
   --target)
-    case ${2-} in asm|js) target=$2; shift 2 ;; *) usage >&2; exit 2 ;; esac ;;
+    case ${2-} in asm|js|wasm|all) target=$2; shift 2 ;; *) usage >&2; exit 2 ;; esac ;;
 esac
 if [ "$#" -gt 1 ]; then usage >&2; exit 2; fi
 host=${1:-${EMELA_SELFHOST:-"$root/../emela-selfhost"}}
@@ -27,6 +27,19 @@ trap 'exit 1' HUP INT TERM
 mkdir "$tmp/src"
 cp "$host/Pome.toml" "$tmp/"
 cp "$host"/src/*.emel "$tmp/src/"
+# Record exactly the files read, including sources not in the base commit.
+(
+  cd "$tmp"
+  node -e '
+    const fs = require("node:fs"), {createHash} = require("node:crypto")
+    const hash = createHash("sha256")
+    for (const file of ["Pome.toml", ...fs.readdirSync("src").sort().map(f => "src/" + f)]) {
+      const digest = createHash("sha256").update(fs.readFileSync(file)).digest("hex")
+      hash.update(digest + "  " + file + "\n")
+    }
+    console.log("selfhost input SHA-256 " + hash.digest("hex"))
+  '
+)
 # Keep the host's entry point and the Scope/Target names used by its
 # checker and ELF writer. The IR only uses their common interface.
 for module in "$root"/src/*.emel; do
@@ -35,6 +48,13 @@ for module in "$root"/src/*.emel; do
   esac
   cp "$module" "$tmp/src/"
 done
+
+# The backend sources live in the compiler repository. Apply the new primitive
+# only to this copy, failing on an incompatible runtime or instruction table.
+(
+  cd "$tmp"
+  git apply --whitespace=error "$root/integration/asm-zero.patch" "$root/integration/js-wasm-zero.patch"
+)
 
 # Match exactly one current pipeline and its backend handoff. A different
 # compiler revision needs a deliberate port rather than an untested splice.
@@ -60,7 +80,7 @@ if ! awk '
   }
   { print }
   END { if (imports != 1 || replacements != 1) exit 1 }
-' - "$host/src/main.emel" > "$tmp/src/main.emel" <<'EMELA'
+' - "$tmp/src/main.emel" > "$tmp/main.new" <<'EMELA'
   fused = IrFusion.fuse(source, policy.optimize, target)
   optimized = IrOpt.optimize(fused.program, policy)
   program = optimized.program
@@ -90,14 +110,18 @@ then
   exit 1
 fi
 
+mv "$tmp/main.new" "$tmp/src/main.emel"
+
 seed="$root/seed/emelac.mjs"
 node "$seed" build "$tmp" --lib "$root/lib" --target asm --opt-profile dev -o "$tmp/emelac"
-suffix=''
-if [ "$target" = js ]; then suffix=.mjs; fi
 
 run_program() {
   output=$1
-  if [ "$target" = js ]; then set -- node "$output$suffix"; else set -- "$output"; fi
+  case "$target" in
+    js)   set -- node "$output$suffix" ;;
+    wasm) set -- wasmtime "$output$suffix" ;;
+    asm)  set -- "$output" ;;
+  esac
   if command -v timeout >/dev/null 2>&1; then set -- timeout 30 "$@"; fi
   status=0
   "$@" </dev/null >"$output.out" 2>"$output.err" || status=$?
@@ -110,7 +134,7 @@ run_program() {
 
 check_program() {
   name=${1##*/}
-  dir=$tmp/$name
+  dir=$tmp/$target-$name
   mkdir "$dir"
   expected=0
   if [ "$name" = ir_fusion_defect.emel ]; then expected=101; fi
@@ -140,7 +164,52 @@ check_program() {
       }
     ' <"$dir/balanced.jsonl"
   fi
+  if [ "$name" = ir_zero_fill.emel ]; then
+    node -e '
+      const fs = require("node:fs")
+      const fills = file => fs.readFileSync(file, "utf8").split("\n").filter(Boolean)
+        .map(line => JSON.parse(line)).filter(r => r.pass === "IrBulkFill" &&
+          r.kind === "FastPathAdopted" && r.reason_code === "zero_fill")
+      const sites = fills(process.argv[2])
+      if (fills(process.argv[1]).length || sites.length !== 1 || sites[0].fn_symbol !== "Main.main") {
+        throw new Error("expected zero fills only in balanced Main.main, never in Main.fallbacks")
+      }
+    ' "$dir/dev.jsonl" "$dir/balanced.jsonl"
+  fi
   echo "ok $target $name"
+}
+
+# The type argument need not be the element type in a replacement library.
+# Keep the same body so that this specifically exercises the signature check.
+cp -R "$root/lib" "$tmp/option-lib"
+sed 's/repeat\[A\](value: A, count: Int) -> Array\[A\]/repeat[A](value: Option[A], count: Int) -> Array[Option[A]]/' \
+  "$root/lib/std/array.emel" > "$tmp/option-lib/std/array.emel"
+if cmp -s "$root/lib/std/array.emel" "$tmp/option-lib/std/array.emel"; then
+  echo "Could not substitute the signature of Std.Array.repeat" >&2
+  exit 1
+fi
+cat > "$tmp/option.emel" <<'EMELA'
+import Std.Array
+import Std.Array.{Array}
+fn main() {
+  xs: Array[Option[Int]] = Array.repeat(None, 3)
+  assert Array.size(xs) == 3
+  assert Array.get(xs, 2) == Some(None)
+}
+EMELA
+
+check_replacement() {
+  name=option.emel
+  expected=0
+  out="$tmp/$target-option"
+  "$tmp/emelac" build "$tmp/option.emel" --lib "$tmp/option-lib" --target "$target" \
+    --opt-profile balanced --opt-remarks "$out.jsonl" -o "$out$suffix"
+  if grep -q '"reason_code":"zero_fill"' "$out.jsonl"; then
+    echo "Substituted Option element was treated as an Int in $target" >&2
+    exit 1
+  fi
+  run_program "$out"
+  echo "ok $target replacement repeat signature"
 }
 
 # Batches keep different compiles isolated and bound the number of processes.
@@ -150,14 +219,24 @@ drain() {
   if [ "$failed" != 0 ]; then exit 1; fi
   pids=''
 }
-pids=''
-count=0
-for file in "$root"/tests/programs/*.emel; do
-  test -f "$file" || { echo "No IR programs found" >&2; exit 1; }
-  check_program "$file" &
-  pids="$pids $!"
-  count=$((count + 1))
-  if [ $((count % 4)) = 0 ]; then drain; fi
+targets=$target
+if [ "$target" = all ]; then targets="asm js wasm"; fi
+for target in $targets; do
+  case "$target" in
+    js)   suffix=.mjs ;;
+    wasm) suffix=.wasm ;;
+    asm)  suffix='' ;;
+  esac
+  pids=''
+  count=0
+  for file in "$root"/tests/programs/*.emel; do
+    test -f "$file" || { echo "No IR programs found" >&2; exit 1; }
+    check_program "$file" &
+    pids="$pids $!"
+    count=$((count + 1))
+    if [ $((count % 4)) = 0 ]; then drain; fi
+  done
+  drain
+  check_replacement
+  echo "$count $target programs matched the seed in both dev and balanced"
 done
-drain
-echo "$count $target programs matched the seed in both dev and balanced"

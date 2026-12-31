@@ -8,7 +8,14 @@ import IrRepr.{ModuleReprTable, ReprScalar, TypeLayout}
 import Scope
 import Scope.{FLOAT, INT, TEXT}
 import Table
-import Target.{MacOsArm64, Target, Wasm}
+import Target.{Js, MacOsArm64, Target, Wasm}
+
+## Native and Wasm need room for the eight-byte header and all payload words.
+## JS uses the runtime's upper bound on dense arrays.
+pub fn fits_zero_fill(target: Target, count: Int) -> Bool {
+  limit = if target == Js { 33554432 } else { (2147483647 - 8) / 8 }
+  count > 0 && count <= limit
+}
 
 pub enum AccessMode {
   Read
