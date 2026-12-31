@@ -185,25 +185,35 @@ fn in_use(program: Program, entry_name: String) -> Program {
         if Table.contains(used.functions, name) || Table.contains(used.consts, name) {
           go(rest, used)
         } else {
-          Table.get(program.functions, name) match {
-            Some(f) -> {
-              f = prepared(program, f)
-              functions = Table.insert(used.functions, name, f)
-              go(names_in(f.body, rest), Program(functions:, ..used))
-            }
-            None -> Table.get(program.consts, name) match {
-              Some(c) -> {
-                c = prepared(program, c)
-                go(
-                  names_in(c.body, rest),
-                  Program(consts: Table.insert(used.consts, name, c), ..used),
-                )
-              }
-              None -> go(rest, used)
-            }
-          }
+          (work, used) = include_name(program, name, rest, used)
+          go(work, used)
         }
       }
+    }
+  }
+}
+
+fn include_name(
+  program: Program,
+  name: String,
+  rest: List[String],
+  used: Program,
+) -> (List[String], Program) {
+  Table.get(program.functions, name) match {
+    Some(f) -> {
+      f = prepared(program, f)
+      functions = Table.insert(used.functions, name, f)
+      (names_in(f.body, rest), Program(functions:, ..used))
+    }
+    None -> Table.get(program.consts, name) match {
+      Some(c) -> {
+        c = prepared(program, c)
+        (
+          names_in(c.body, rest),
+          Program(consts: Table.insert(used.consts, name, c), ..used),
+        )
+      }
+      None -> (rest, used)
     }
   }
 }
@@ -1119,23 +1129,7 @@ fn operands(
   if List.length(args) != List.length(modes) {
     panic("internal error: #{List.length(modes)} modes for #{List.length(args)} operands")
   }
-  (rev, direct, held) = List.fold(
-    List.zip(args, modes),
-    from: ([], no_places(), no_places()),
-    f: |(rev, direct, held), (e, mode)| {
-      path = field_path(e)
-      path match {
-        Some((root, steps)) -> {
-          own = if mode == Size { no_places() } else { places_at(here, root, steps) }
-          ([Operand(e, mode, path, direct), ..rev], join(direct, own), held)
-        }
-        None -> {
-          own = if mode == Read { held_by(here, e) } else { no_places() }
-          ([Operand(e, mode, path, held), ..rev], direct, join(held, own))
-        }
-      }
-    },
-  )
+  (rev, direct, held) = operand_places(here, args, modes)
   (args, later, _, is_late, next) = List.fold(
     rev,
     from: ([], no_places(), no_places(), False, next),
@@ -1172,6 +1166,26 @@ fn operands(
   } else {
     Operands(args, [], uses, next)
   }
+}
+
+fn operand_places(here: Here, args: List[Core], modes: List[Mode]) -> (List[Operand], Places, Places) {
+  List.fold(
+    List.zip(args, modes),
+    from: ([], no_places(), no_places()),
+    f: |(rev, direct, held), (e, mode)| {
+      path = field_path(e)
+      path match {
+        Some((root, steps)) -> {
+          own = if mode == Size { no_places() } else { places_at(here, root, steps) }
+          ([Operand(e, mode, path, direct), ..rev], join(direct, own), held)
+        }
+        None -> {
+          own = if mode == Read { held_by(here, e) } else { no_places() }
+          ([Operand(e, mode, path, held), ..rev], direct, join(held, own))
+        }
+      }
+    },
+  )
 }
 
 ## Evaluates the operands that do something before the locals and their parts are read.

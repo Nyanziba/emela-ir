@@ -1017,36 +1017,47 @@ fn match_in_place_map(parts: LoopParts) -> Bool {
   } else {
     parts.done match {
       Local(out) -> {
-        alias_ok = bound_of(parts.binds, out) match {
-          Some(Local(a)) where (
-            a == parts.array && out != parts.array && out != parts.iv && out != parts.size
-          ) -> {
-            defs = List.filter(parts.binds, |(n, _)| n == out)
-            List.length(defs) == 1
-              && List.all(parts.binds, |(n, e)| n == out || !Core.mentions(e, out))
-              && List.all(parts.inits, |(_, e)| !Core.mentions(e, out))
-          }
-          _ -> False
-        }
-        if !alias_ok {
+        if !in_place_alias_ok(parts, out) {
           False
         } else {
-          match_item_let(parts.go, parts.array, parts.iv) match {
-            Some((item, inner)) -> inner match {
-              Let(made, value, Seq(Prim("$ir.array_put", [Local(o), Local(i), Local(m)]), next)) where (
-                o == out && i == parts.iv && m == made && is_step(next, parts.label, parts.iv)
-                  && item != out && item != parts.array && item != parts.size
-                  && made != out && made != item && made != parts.iv
-                  && !Core.mentions(value, made) && !Core.mentions(value, out)
-              ) -> True
-              _ -> False
-            }
-            None -> False
-          }
+          in_place_body_ok(parts, out)
         }
       }
       _ -> False
     }
+  }
+}
+
+fn in_place_alias_ok(parts: LoopParts, out: Int) -> Bool {
+  bound_of(parts.binds, out) match {
+    Some(Local(a)) where (
+      a == parts.array && out != parts.array && out != parts.iv && out != parts.size
+    ) -> {
+      defs = List.filter(parts.binds, |(n, _)| n == out)
+      List.length(defs) == 1
+        && List.all(parts.binds, |(n, e)| n == out || !Core.mentions(e, out))
+        && List.all(parts.inits, |(_, e)| !Core.mentions(e, out))
+    }
+    _ -> False
+  }
+}
+
+fn in_place_bindings_ok(parts: LoopParts, item: Int, made: Int, out: Int, value: Core) -> Bool {
+  item != out && item != parts.array && item != parts.size
+  && made != out && made != item && made != parts.iv
+  && !Core.mentions(value, made) && !Core.mentions(value, out)
+}
+
+fn in_place_body_ok(parts: LoopParts, out: Int) -> Bool {
+  match_item_let(parts.go, parts.array, parts.iv) match {
+    Some((item, inner)) -> inner match {
+      Let(made, value, Seq(Prim("$ir.array_put", [Local(o), Local(i), Local(m)]), next)) where (
+        map_step_matches(parts, out, made, o, i, m, next)
+          && in_place_bindings_ok(parts, item, made, out, value)
+      ) -> True
+      _ -> False
+    }
+    None -> False
   }
 }
 
@@ -1067,36 +1078,10 @@ fn match_map(
         match_item_let(parts.go, parts.array, parts.iv) match {
           Some((item, inner)) -> inner match {
             Let(made, value, Seq(Prim("$ir.array_put", [Local(o), Local(i), Local(m)]), next)) where (
-              o == out && i == parts.iv && m == made && is_step(next, parts.label, parts.iv)
-                && item != out && item != parts.iv && item != parts.array && item != parts.size
-                && made != out && made != parts.iv && made != parts.array && made != parts.size
-                && made != item && !Core.mentions(value, made)
+              map_step_matches(parts, out, made, o, i, m, next)
+                && map_bindings_ok(parts, item, made, out, value)
             ) -> {
-              fresh_bind = fresh_out_bind(parts.binds, out, parts.size, parts.array)
-              fresh_ok = fresh_bind && out != parts.iv && map_out_uses_ok(parts, out)
-              reads_out = Core.mentions(value, out)
-              pure = region_pure(ctx, value)
-              item_ok = if scalar_ty_option(ev.elem_ty) { Some(item) } else { None }
-              scalar_ok = scalar_expr_ok(ScalarScope(parts.iv, None, item_ok, []), value)
-              no_mem = pure && scalar_ok && !reads_out
-              base = base_checks(
-                expr,
-                origin,
-                Kernel.IndependentMap,
-                ev,
-                pure,
-                no_mem,
-                if pure { "callback body is Quiet and has no interrupt, raise, rescue, Apply or back-edge" } else { "callback body has observable effects, an interrupt boundary, or an unverified call/Apply/Again/Raise/Rescue" },
-                if !reads_out {
-                  if scalar_ok { "writes go only to the fresh output at iv; callback is a non-allocating pure scalar body over the immutable input" } else { "callback has allocation, a non-scalar or captured local, a closure, an index read, or a call" }
-                } else { "callback reads or aliases the output buffer mutated by earlier iterations" },
-              )
-              checks = List.append(base, [
-                ProofCheck(FactKind.FreshOutputAlloc, fresh_ok, "explicit fresh-output proof: out is bound once to $ir.array_fill(0, size(array)), distinct from source/size/iv, and never escapes or aliases"),
-                ProofCheck(FactKind.DisjointBuffers, fresh_ok, "out is a dominating fresh allocation distinct from the source array and has no other uses"),
-                ProofCheck(FactKind.NoLoopCarriedSsaDep, True, "loop state is only (iv, 0), stepped only by iv + 1"),
-              ])
-              Some(Candidate(Kernel.IndependentMap, None, checks))
+              build_map(parts, origin, ctx, expr, ev, out, item, value)
             }
             _ -> None
           }
@@ -1106,6 +1091,51 @@ fn match_map(
       _ -> None
     }
   }
+}
+
+fn map_step_matches(parts: LoopParts, out: Int, made: Int, o: Int, i: Int, m: Int, next: Core) -> Bool {
+  o == out && i == parts.iv && m == made && is_step(next, parts.label, parts.iv)
+}
+
+fn map_bindings_ok(parts: LoopParts, item: Int, made: Int, out: Int, value: Core) -> Bool {
+  item != out && item != parts.iv && item != parts.array && item != parts.size
+  && made != out && made != parts.iv && made != parts.array && made != parts.size
+  && made != item && !Core.mentions(value, made)
+}
+
+fn build_map(
+  parts: LoopParts,
+  origin: LoopOrigin,
+  ctx: Context,
+  expr: Core,
+  ev: KernelEvidence,
+  out: Int, item: Int, value: Core,
+) -> Option[Candidate] {
+  fresh_bind = fresh_out_bind(parts.binds, out, parts.size, parts.array)
+  fresh_ok = fresh_bind && out != parts.iv && map_out_uses_ok(parts, out)
+  reads_out = Core.mentions(value, out)
+  pure = region_pure(ctx, value)
+  item_ok = if scalar_ty_option(ev.elem_ty) { Some(item) } else { None }
+  scalar_ok = scalar_expr_ok(ScalarScope(parts.iv, None, item_ok, []), value)
+  no_mem = pure && scalar_ok && !reads_out
+  base = base_checks(
+    expr,
+    origin,
+    Kernel.IndependentMap,
+    ev,
+    pure,
+    no_mem,
+    if pure { "callback body is Quiet and has no interrupt, raise, rescue, Apply or back-edge" } else { "callback body has observable effects, an interrupt boundary, or an unverified call/Apply/Again/Raise/Rescue" },
+    if !reads_out {
+      if scalar_ok { "writes go only to the fresh output at iv; callback is a non-allocating pure scalar body over the immutable input" } else { "callback has allocation, a non-scalar or captured local, a closure, an index read, or a call" }
+    } else { "callback reads or aliases the output buffer mutated by earlier iterations" },
+  )
+  checks = List.append(base, [
+    ProofCheck(FactKind.FreshOutputAlloc, fresh_ok, "explicit fresh-output proof: out is bound once to $ir.array_fill(0, size(array)), distinct from source/size/iv, and never escapes or aliases"),
+    ProofCheck(FactKind.DisjointBuffers, fresh_ok, "out is a dominating fresh allocation distinct from the source array and has no other uses"),
+    ProofCheck(FactKind.NoLoopCarriedSsaDep, True, "loop state is only (iv, 0), stepped only by iv + 1"),
+  ])
+  Some(Candidate(Kernel.IndependentMap, None, checks))
 }
 
 # ---- Kernel.OrderedFold / Kernel.ReassociableReduction ----
@@ -1155,24 +1185,11 @@ fn build_fold(
   pure = region_pure(ctx, acc_next)
   acc_uses = count_local(acc_next, acc)
   float_side = ev.acc_ty == Some(FLOAT) || has_float(widths, init) || has_float(widths, acc_next)
-  # M3: `Num` and `+` do not tell the type, so the accumulator needs a typed proof of its own.
-  int_acc = ev.acc_ty == Some(INT) && is_proved_int_atom(init, widths)
-  ints = if ev.elem_ty == Some(INT) { [parts.iv, item] } else { [parts.iv] }
-  reassoc = if pure && acc_uses == 1 && !float_side && int_acc {
-    reassociable_form(acc_next, acc, ints)
-  } else {
-    None
-  }
+  reassoc = fold_reassociation(parts, ev, init, widths, item, pure, acc_uses, float_side, acc_next, acc)
   init_ok = !Core.mentions(init, acc) && !Core.mentions(init, parts.iv) && !Core.mentions(init, item)
   ssa_ok = init_ok && !Core.mentions(parts.done, parts.iv)
   kind = if float_side { StrictBinary64Ordered } else { CustomOrdered }
-  # M2: both the type of the accumulator and the init have to be scalars, also if the callback never
-  # reads the accumulator. An unknown type is no proof, whatever `acc_next` looks like.
-  acc_ok = scalar_ty_option(ev.acc_ty) && scalar_init_ok(parts, init)
-  acc_local = if acc_ok { Some(acc) } else { None }
-  item_local = if scalar_ty_option(ev.elem_ty) { Some(item) } else { None }
-  scalar_ok = scalar_expr_ok(ScalarScope(parts.iv, acc_local, item_local, []), acc_next)
-  no_mem = pure && acc_ok && scalar_ok
+  (acc_ok, scalar_ok, no_mem) = fold_memory(parts, ev, init, acc, item, acc_next, pure)
   (kernel, shape) = reassoc match {
     Some(op) -> (
       Kernel.ReassociableReduction,
@@ -1188,9 +1205,7 @@ fn build_fold(
     pure,
     no_mem,
     if pure { "fold callback body is Quiet and has no interrupt, raise, rescue, Apply or back-edge" } else { "fold callback body has observable effects, an interrupt boundary, or an unverified call/Apply/Again/Raise/Rescue" },
-    if pure {
-      if !acc_ok { "the accumulator is not proved to be a non-allocating scalar: both acc_ty and init have to be one" } else if scalar_ok { "fold reads only the immutable input at iv and carries acc as a non-allocating pure scalar value" } else { "fold callback has allocation, a non-scalar or captured local, a closure, an index read, or a call" }
-    } else { "effectful body may read or write memory across iterations" },
+    fold_memory_reason(pure, acc_ok, scalar_ok),
   )
   checks = List.append(base, [
     ProofCheck(
@@ -1209,6 +1224,39 @@ fn build_fold(
     ),
   ])
   Some(Candidate(kernel, Some(shape), checks))
+}
+
+fn fold_reassociation(
+  parts: LoopParts, ev: KernelEvidence, init: Core, widths: WidthEnv, item: Int,
+  pure: Bool, acc_uses: Int, float_side: Bool, acc_next: Core, acc: Int,
+) -> Option[ReductionOp] {
+  # M3: `Num` and `+` do not tell the type, so the accumulator needs a typed proof of its own.
+  int_acc = ev.acc_ty == Some(INT) && is_proved_int_atom(init, widths)
+  ints = if ev.elem_ty == Some(INT) { [parts.iv, item] } else { [parts.iv] }
+  if pure && acc_uses == 1 && !float_side && int_acc {
+    reassociable_form(acc_next, acc, ints)
+  } else {
+    None
+  }
+}
+
+fn fold_memory(
+  parts: LoopParts, ev: KernelEvidence, init: Core, acc: Int, item: Int, acc_next: Core, pure: Bool,
+) -> (Bool, Bool, Bool) {
+  # M2: both the type of the accumulator and the init have to be scalars, also if the callback never
+  # reads the accumulator. An unknown type is no proof, whatever `acc_next` looks like.
+  acc_ok = scalar_ty_option(ev.acc_ty) && scalar_init_ok(parts, init)
+  acc_local = if acc_ok { Some(acc) } else { None }
+  item_local = if scalar_ty_option(ev.elem_ty) { Some(item) } else { None }
+  scalar_ok = scalar_expr_ok(ScalarScope(parts.iv, acc_local, item_local, []), acc_next)
+  no_mem = pure && acc_ok && scalar_ok
+  (acc_ok, scalar_ok, no_mem)
+}
+
+fn fold_memory_reason(pure: Bool, acc_ok: Bool, scalar_ok: Bool) -> String {
+  if pure {
+    if !acc_ok { "the accumulator is not proved to be a non-allocating scalar: both acc_ty and init have to be one" } else if scalar_ok { "fold reads only the immutable input at iv and carries acc as a non-allocating pure scalar value" } else { "fold callback has allocation, a non-scalar or captured local, a closure, an index read, or a call" }
+  } else { "effectful body may read or write memory across iterations" }
 }
 
 fn op_of(o: Option[ReductionOp]) -> ReductionOp {
@@ -1236,37 +1284,9 @@ fn match_scan(
           Some((item, inner)) -> inner match {
             Branch(pred, Make(shape, [Local(found_at)]), step) where (
               shape == IrContract.some_shape() && found_at == parts.iv && is_step(step, parts.label, parts.iv)
-                && item != parts.iv && item != parts.array && item != parts.size
+                && distinct_scan_item(parts, item)
             ) -> {
-              pure = region_pure(ctx, pred)
-              item_ok = if scalar_ty_option(ev.elem_ty) { Some(item) } else { None }
-              scalar_ok = scalar_expr_ok(ScalarScope(parts.iv, None, item_ok, []), pred)
-              no_mem = pure && scalar_ok
-              base = base_checks(
-                expr,
-                origin,
-                Kernel.OrderedScan,
-                ev,
-                pure,
-                no_mem,
-                if pure { "predicate is Quiet and has no interrupt, raise, rescue, Apply or back-edge" } else { "predicate has observable effects, an interrupt boundary, or an unverified call/Apply/Again/Raise/Rescue" },
-                if pure {
-                  if scalar_ok { "predicate reads only immutable inputs as a non-allocating pure scalar body; no loop-carried memory write" } else { "predicate has allocation, a non-scalar or captured local, a closure, an index read, or a call" }
-                } else { "effectful predicate may write memory across iterations" },
-              )
-              checks = List.append(base, [
-                ProofCheck(
-                  FactKind.ShortCircuitOrder,
-                  True,
-                  "Branch(pred, Some(iv), Again(iv + 1)) with IrContract.some_shape(): the first true predicate returns Some(iv) and later elements are never evaluated",
-                ),
-                ProofCheck(
-                  FactKind.NoLoopCarriedSsaDep,
-                  True,
-                  "loop state is only (iv, 0), stepped only by iv + 1; no other carried SSA value",
-                ),
-              ])
-              Some(Candidate(Kernel.OrderedScan, None, checks))
+              scan_candidate(parts, origin, ctx, expr, ev, item, pred)
             }
             _ -> None
           }
@@ -1276,6 +1296,50 @@ fn match_scan(
       _ -> None
     }
   }
+}
+
+fn distinct_scan_item(parts: LoopParts, item: Int) -> Bool {
+  item != parts.iv && item != parts.array && item != parts.size
+}
+
+fn scan_candidate(
+  parts: LoopParts,
+  origin: LoopOrigin,
+  ctx: Context,
+  expr: Core,
+  ev: KernelEvidence,
+  item: Int,
+  pred: Core,
+) -> Option[Candidate] {
+  pure = region_pure(ctx, pred)
+  item_ok = if scalar_ty_option(ev.elem_ty) { Some(item) } else { None }
+  scalar_ok = scalar_expr_ok(ScalarScope(parts.iv, None, item_ok, []), pred)
+  no_mem = pure && scalar_ok
+  base = base_checks(
+    expr,
+    origin,
+    Kernel.OrderedScan,
+    ev,
+    pure,
+    no_mem,
+    if pure { "predicate is Quiet and has no interrupt, raise, rescue, Apply or back-edge" } else { "predicate has observable effects, an interrupt boundary, or an unverified call/Apply/Again/Raise/Rescue" },
+    if pure {
+      if scalar_ok { "predicate reads only immutable inputs as a non-allocating pure scalar body; no loop-carried memory write" } else { "predicate has allocation, a non-scalar or captured local, a closure, an index read, or a call" }
+    } else { "effectful predicate may write memory across iterations" },
+  )
+  checks = List.append(base, [
+    ProofCheck(
+      FactKind.ShortCircuitOrder,
+      True,
+      "Branch(pred, Some(iv), Again(iv + 1)) with IrContract.some_shape(): the first true predicate returns Some(iv) and later elements are never evaluated",
+    ),
+    ProofCheck(
+      FactKind.NoLoopCarriedSsaDep,
+      True,
+      "loop state is only (iv, 0), stepped only by iv + 1; no other carried SSA value",
+    ),
+  ])
+  Some(Candidate(Kernel.OrderedScan, None, checks))
 }
 
 # ---- Reasons ----
@@ -1752,6 +1816,14 @@ fn float_folds_stay_strict_binary64_ordered() {
     }
     _ -> panic("Float.- must be Kernel.OrderedFold")
   }
+  check_unqualified_float_folds()
+  r = decision_remark(Stage2, "Main.float_fold", "Std.Array.fold", mul)
+  json = IrMeta.remark_to_json(r)
+  assert String.contains(json, "\"reason_code\":\"ordered_fold\"")
+  assert String.contains(json, "strict left-to-right")
+}
+
+fn check_unqualified_float_folds() -> () {
   # M3: a FloatVal init with an unqualified `+` MUST NOT be ReassociableReduction.
   plus = classify_loop(fold_loop(FloatVal(0, 0), Prim("+", [Local(6), Local(4)])))
   plus match {
@@ -1780,10 +1852,6 @@ fn float_folds_stay_strict_binary64_ordered() {
     }
     _ -> panic("float Local init must stay OrderedFold(StrictBinary64Ordered)")
   }
-  r = decision_remark(Stage2, "Main.float_fold", "Std.Array.fold", mul)
-  json = IrMeta.remark_to_json(r)
-  assert String.contains(json, "\"reason_code\":\"ordered_fold\"")
-  assert String.contains(json, "strict left-to-right")
 }
 
 @test

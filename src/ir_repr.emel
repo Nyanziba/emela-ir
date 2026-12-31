@@ -862,32 +862,7 @@ fn layout_uncached(
           }
         }
       } else {
-        builtin_layout(name, rt.target) match {
-          Some(bl) -> args match {
-            [] -> store_layout(rt, key, bl)
-            _  -> layout_named_ty(g, rt, subst, visiting, name, args, key)
-          }
-          None -> if name == "Option.Option" {
-            args match {
-              [inner_ty] -> layout_option(g, rt, subst, visiting, inner_ty, key)
-              _          -> layout_named_ty(g, rt, subst, visiting, name, args, key)
-            }
-          } else {
-            base_rec = Table.get(rt.by_key, name) match {
-              Some(base_id) -> Table.at(rt.layouts, base_id) match {
-                Some(bl) -> bl.is_recursive_scc
-                None     -> False
-              }
-              None -> False
-            }
-            if base_rec || Table.contains(visiting, key) {
-              l = boxed_layout(ReprBoxedHeap, key, ptr_size(rt.target), True, False)
-              store_layout(rt, key, l)
-            } else {
-              layout_named_ty(g, rt, subst, visiting, name, args, key)
-            }
-          }
-        }
+        layout_builtin_or_named(g, rt, subst, visiting, name, args, key)
       }
     }
     Fun(_, _, _, _) -> {
@@ -909,6 +884,43 @@ fn layout_uncached(
       store_layout(rt, key, l)
     }
     Open(_) -> invalid_layout(rt)
+  }
+}
+
+fn layout_builtin_or_named(
+  g: Globals,
+  rt: ModuleReprTable,
+  subst: Table[String, Ty],
+  visiting: Table[String, Bool],
+  name: String,
+  args: List[Ty],
+  key: String,
+) -> (TypeLayout, ModuleReprTable) {
+  builtin_layout(name, rt.target) match {
+    Some(bl) -> args match {
+      [] -> store_layout(rt, key, bl)
+      _  -> layout_named_ty(g, rt, subst, visiting, name, args, key)
+    }
+    None -> if name == "Option.Option" {
+      args match {
+        [inner_ty] -> layout_option(g, rt, subst, visiting, inner_ty, key)
+        _          -> layout_named_ty(g, rt, subst, visiting, name, args, key)
+      }
+    } else {
+      base_rec = Table.get(rt.by_key, name) match {
+        Some(base_id) -> Table.at(rt.layouts, base_id) match {
+          Some(bl) -> bl.is_recursive_scc
+          None     -> False
+        }
+        None -> False
+      }
+      if base_rec || Table.contains(visiting, key) {
+        l = boxed_layout(ReprBoxedHeap, key, ptr_size(rt.target), True, False)
+        store_layout(rt, key, l)
+      } else {
+        layout_named_ty(g, rt, subst, visiting, name, args, key)
+      }
+    }
   }
 }
 
@@ -1060,21 +1072,34 @@ fn eq_safe_ty(g: Globals, ty: Ty) -> Bool {
         } else if !closed_ty(t) {
           False
         } else {
-          Table.get(seen, key) match {
-            Some(True) -> go(rest, seen)
-            Some(False) -> False
-            None -> eq_children(g, t) match {
-              None -> False
-              Some(children) -> {
-                next = List.fold(children, from: [(t, True), ..rest], f: |xs, c| [(c, False), ..xs])
-                go(next, Table.insert(seen, key, False))
-              }
-            }
+          eq_visit(g, t, rest, seen, key) match {
+            None -> False
+            Some((work, seen)) -> go(work, seen)
           }
         }
       }
     }
   }
+}
+
+fn eq_visit(
+  g: Globals,
+  t: Ty,
+  rest: List[(Ty, Bool)],
+  seen: Table[String, Bool],
+  key: String,
+) -> Option[(List[(Ty, Bool)], Table[String, Bool])] {
+  Table.get(seen, key) match {
+    Some(True) -> Some((rest, seen))
+    Some(False) -> None
+    None -> eq_work(g, t, rest) |> Option.map(|next| (next, Table.insert(seen, key, False)))
+  }
+}
+
+fn eq_work(g: Globals, t: Ty, rest: List[(Ty, Bool)]) -> Option[List[(Ty, Bool)]] {
+  eq_children(g, t) |> Option.map(|children| {
+    List.fold(children, from: [(t, True), ..rest], f: |xs, c| [(c, False), ..xs])
+  })
 }
 
 pub fn bitwise_eq_safe(
@@ -1087,15 +1112,8 @@ pub fn bitwise_eq_safe(
   Table.at(rt.layouts, repr_id) match {
     None -> False
     Some(l) -> {
-      kind_ok = l.kind match {
-        ReprScalar           -> True
-        ReprUnboxedValue     -> True
-        ReprNewtypeErased(_) -> True
-        _                    -> False
-      }
       if (
-        !closed_ty(ty) || l.size < 0 || l.align <= 0 || l.has_rc || l.has_padding || l.has_inactive_payload || l.is_external ||
-          l.is_recursive_scc || !kind_ok || rt.target != target || l.repr_id != repr_id
+        !closed_ty(ty) || !valid_eq_layout(l) || rt.target != target || l.repr_id != repr_id
           || Table.get(rt.by_key, type_key(ty)) != Some(repr_id) || l.type_name != type_key(ty)
       ) {
         False
@@ -1104,6 +1122,17 @@ pub fn bitwise_eq_safe(
       }
     }
   }
+}
+
+fn valid_eq_layout(l: TypeLayout) -> Bool {
+  kind_ok = l.kind match {
+    ReprScalar           -> True
+    ReprUnboxedValue     -> True
+    ReprNewtypeErased(_) -> True
+    _                    -> False
+  }
+  (l.size >= 0 && l.align > 0 && !l.has_rc && !l.has_padding && !l.has_inactive_payload
+    && !l.is_external && !l.is_recursive_scc && kind_ok)
 }
 
 fn child_id(rt: ModuleReprTable, parent: Int, ty: Ty) -> Option[Int] {
@@ -1130,8 +1159,7 @@ fn valid_scalar(rt: ModuleReprTable, repr_id: Int, l: TypeLayout) -> Bool {
 
 fn zero_children(rt: ModuleReprTable, repr_id: Int) -> Option[List[Int]] {
   Table.at(rt.layouts, repr_id) match {
-    Some(l) where l.size >= 0 && l.align > 0 && l.repr_id == repr_id && !l.has_rc && !l.is_external
-      && !l.is_recursive_scc && !l.niche.uses_null_niche && !l.has_inactive_payload -> l.kind match {
+    Some(l) where valid_zero_layout(l, repr_id) -> l.kind match {
       ReprScalar where valid_scalar(rt, repr_id, l) -> Some([])
       ReprNewtypeErased(inner) where inner < repr_id -> Some([inner])
       ReprUnboxedValue -> Table.at(rt.zero_fields, repr_id) match {
@@ -1145,6 +1173,11 @@ fn zero_children(rt: ModuleReprTable, repr_id: Int) -> Option[List[Int]] {
     }
     _ -> None
   }
+}
+
+fn valid_zero_layout(l: TypeLayout, repr_id: Int) -> Bool {
+  (l.size >= 0 && l.align > 0 && l.repr_id == repr_id && !l.has_rc && !l.is_external
+    && !l.is_recursive_scc && !l.niche.uses_null_niche && !l.has_inactive_payload)
 }
 
 pub fn zero_bit_valid(rt: ModuleReprTable, repr_id: Int) -> Bool {
@@ -1176,24 +1209,32 @@ fn zero_constant(rt: ModuleReprTable, expr: Core, ty: Ty, repr_id: Int, budget: 
     || (key == "Int.Int" && Table.get(rt.by_key, "Array[Int].slot") == Some(repr_id)))
   Table.at(rt.layouts, repr_id) match {
     Some(l) where budget > 0 && closed_ty(ty) && registered && l.type_name == key -> {
-      (expr, ty) match {
-        (Num(0), Con(name, [])) -> name == "Int.Int" || name == "Bool.Bool" || name == "UInt8.UInt8"
-        (NumU32(0), Con("UInt.UInt", [])) -> True
-        (Num64(0, 0, unsigned), Con(name, [])) -> name == (if unsigned { "UInt64.UInt64" } else { "Int64.Int64" })
-        (FloatVal(0, 0), Con("Float.Float", [])) -> True
-        (Make(shape, args), Con(_, _)) where rt.target != Js -> Table.at(rt.zero_fields, repr_id) match {
-          Some((expected, fields)) where (shape == expected && shape.arity == List.length(args)
-            && List.length(args) == List.length(fields)) -> {
-            share = (budget - 1) / Int.max(1, shape.arity)
-            List.all(List.zip(args, fields), |(arg, field)| child_id(rt, repr_id, field) match {
-              Some(id) -> zero_constant(rt, arg, field, id, share)
-              None -> False
-            })
-          }
-          _ -> False
-        }
-        _ -> False
-      }
+      zero_value(rt, expr, ty, repr_id, budget)
+    }
+    _ -> False
+  }
+}
+
+fn zero_value(rt: ModuleReprTable, expr: Core, ty: Ty, repr_id: Int, budget: Int) -> Bool {
+  (expr, ty) match {
+    (Num(0), Con(name, [])) -> name == "Int.Int" || name == "Bool.Bool" || name == "UInt8.UInt8"
+    (NumU32(0), Con("UInt.UInt", [])) -> True
+    (Num64(0, 0, unsigned), Con(name, [])) -> name == (if unsigned { "UInt64.UInt64" } else { "Int64.Int64" })
+    (FloatVal(0, 0), Con("Float.Float", [])) -> True
+    (Make(shape, args), Con(_, _)) where rt.target != Js -> zero_fields_match(rt, repr_id, shape, args, budget)
+    _ -> False
+  }
+}
+
+fn zero_fields_match(rt: ModuleReprTable, repr_id: Int, shape: Shape, args: List[Core], budget: Int) -> Bool {
+  Table.at(rt.zero_fields, repr_id) match {
+    Some((expected, fields)) where (shape == expected && shape.arity == List.length(args)
+      && List.length(args) == List.length(fields)) -> {
+      share = (budget - 1) / Int.max(1, shape.arity)
+      List.all(List.zip(args, fields), |(arg, field)| child_id(rt, repr_id, field) match {
+        Some(id) -> zero_constant(rt, arg, field, id, share)
+        None -> False
+      })
     }
     _ -> False
   }
@@ -1639,10 +1680,7 @@ pub fn eq_safe_array_slot(
   } else {
     array_slot(target, ty) |> Option.and_then(|(slot, rt_slot)| {
       (value, rt_values) = layout_for_ty(g, rt, ty)
-      ok = slot.size == 8 && slot.align == 8 && slot.size % slot.align == 0
-        && slot.kind == ReprScalar && slot.type_name == value.type_name
-        && !slot.has_rc && !slot.has_padding && !slot.has_inactive_payload
-        && !slot.is_external && !slot.is_recursive_scc
+      ok = valid_eq_slot(slot, value)
         && value.size >= 0 && value.align > 0 && value.size <= slot.size
         && rt_values.target == target
         && trivial_bitwise_copy(rt_slot, slot.repr_id)
@@ -1650,6 +1688,13 @@ pub fn eq_safe_array_slot(
       if ok { Some((slot, rt_slot)) } else { None }
     })
   }
+}
+
+fn valid_eq_slot(slot: TypeLayout, value: TypeLayout) -> Bool {
+  (slot.size == 8 && slot.align == 8 && slot.size % slot.align == 0
+    && slot.kind == ReprScalar && slot.type_name == value.type_name
+    && !slot.has_rc && !slot.has_padding && !slot.has_inactive_payload
+    && !slot.is_external && !slot.is_recursive_scc)
 }
 
 @test

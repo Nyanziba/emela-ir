@@ -74,15 +74,10 @@ pub fn materialize(
 ) -> Option[BufferRange] {
   count = Int.max(0, pending.element_count)
   index = Option.or(pending.logical_index, 0)
-  guarded = pending.guard_token == None || pending.guard_token == active_guard
-  allowed = alloc.permissions == ReadWrite || alloc.permissions == mode
   IrRepr.layout_by_id(rt, alloc.repr) match {
     Some(l) where l.kind == ReprScalar && !l.is_external && l.repr_id == alloc.repr -> {
-      # Bound the factors before multiplying. Checking a sum of byte sizes can wrap.
-      if (!alloc.live || alloc.origin != pending.logical_alloc_origin || !guarded || !allowed
-        || alloc.capacity < 0 || index < 0 || l.size <= 0 || l.align <= 0
-        || alloc.alignment <= 0 || alloc.alignment % l.align != 0 || l.size % l.align != 0
-        || index > alloc.capacity / l.size || count > (alloc.capacity - index * l.size) / l.size) {
+      if (!access_allowed(pending, alloc, mode, active_guard)
+        || invalid_extent(alloc, l, index, count)) {
         None
       } else {
         Some(BufferRange(
@@ -93,6 +88,19 @@ pub fn materialize(
     }
     _ -> None
   }
+}
+
+fn access_allowed(pending: PendingBufferRange, alloc: Allocation, mode: AccessMode, active_guard: Option[Int]) -> Bool {
+  guarded = pending.guard_token == None || pending.guard_token == active_guard
+  allowed = alloc.permissions == ReadWrite || alloc.permissions == mode
+  alloc.live && alloc.origin == pending.logical_alloc_origin && guarded && allowed
+}
+
+fn invalid_extent(alloc: Allocation, l: TypeLayout, index: Int, count: Int) -> Bool {
+  # Bound the factors before multiplying. Checking a sum of byte sizes can wrap.
+  (alloc.capacity < 0 || index < 0 || l.size <= 0 || l.align <= 0
+    || alloc.alignment <= 0 || alloc.alignment % l.align != 0 || l.size % l.align != 0
+    || index > alloc.capacity / l.size || count > (alloc.capacity - index * l.size) / l.size)
 }
 
 pub fn access(r: BufferRange) -> Access {
@@ -119,11 +127,7 @@ pub fn verifies(
 ## Only the representation and constant checks for BulkFill. A caller must separately
 ## verify the range, standard declaration, fresh allocation and fresh result contract.
 pub fn zero_fill_value(rt: ModuleReprTable, r: BufferRange, value: Core) -> Bool {
-  layout_ok = IrRepr.layout_by_id(rt, r.repr) match {
-    Some(l) -> l.kind == ReprScalar && !l.is_external && l.repr_id == r.repr
-      && l.type_name == r.element_type && l.size == r.stride && l.align == r.alignment
-    None -> False
-  }
+  layout_ok = zero_fill_layout(rt, r)
   literal_ok = value match {
     Num(_) -> List.any(["Int.Int", "UInt8.UInt8", "Bool.Bool"], |name| name == r.element_type)
     NumU32(_) -> r.element_type == "UInt.UInt"
@@ -135,6 +139,14 @@ pub fn zero_fill_value(rt: ModuleReprTable, r: BufferRange, value: Core) -> Bool
     && IrRepr.trivial_bitwise_copy(rt, r.repr)
     && IrRepr.zero_bit_valid(rt, r.repr)
     && IrRepr.is_all_zero_fill_constant(rt, value, Con(r.element_type, []), r.repr)
+}
+
+fn zero_fill_layout(rt: ModuleReprTable, r: BufferRange) -> Bool {
+  IrRepr.layout_by_id(rt, r.repr) match {
+    Some(l) -> l.kind == ReprScalar && !l.is_external && l.repr_id == r.repr
+      && l.type_name == r.element_type && l.size == r.stride && l.align == r.alignment
+    None -> False
+  }
 }
 
 ## The range of the fresh array of `n` zeros that the site makes. `IrBulkFill` and `IrFacts` both go by
@@ -325,13 +337,7 @@ fn a_copy_needs_clamped_bounds_and_elements_that_are_words() {
     Some(r) -> r
     None    -> panic("no range")
   }
-  assert r.source == IndexRange(-5, Lo, Hi, Read) && r.destination == IndexRange(4, Known(0), Length, Write)
-  assert r.stride == 8 && are_disjoint(r) && verifies_copy(dynamic, r)
-  assert !are_disjoint(CopyRange(source: r.destination, ..r))
-  assert !verifies_copy(dynamic, CopyRange(source: r.destination, ..r))
-  assert !verifies_copy(dynamic, CopyRange(destination: IndexRange(5, Known(0), Length, Write), ..r))
-  assert !verifies_copy(dynamic, CopyRange(stride: 4, ..r))
-  assert !verifies_copy(dynamic, CopyRange(target: Js, ..r))
+  check_dynamic_copy(dynamic, r)
   assert !verifies_copy(pending(INT, bounds(Some(1), None)), r)
   assert !verifies_copy(pending(FLOAT, bounds(None, None)), r)
   made = |ty, b| Option.is_some(materialize_copy(pending(ty, b), MacOsArm64))
@@ -345,6 +351,16 @@ fn a_copy_needs_clamped_bounds_and_elements_that_are_words() {
     Some(r) -> assert r.destination.end == Known(4) && r.source.first == Known(2) && r.stride == 4
     None    -> assert False
   }
+}
+
+fn check_dynamic_copy(dynamic: PendingCopyRange, r: CopyRange) -> () {
+  assert r.source == IndexRange(-5, Lo, Hi, Read) && r.destination == IndexRange(4, Known(0), Length, Write)
+  assert r.stride == 8 && are_disjoint(r) && verifies_copy(dynamic, r)
+  assert !are_disjoint(CopyRange(source: r.destination, ..r))
+  assert !verifies_copy(dynamic, CopyRange(source: r.destination, ..r))
+  assert !verifies_copy(dynamic, CopyRange(destination: IndexRange(5, Known(0), Length, Write), ..r))
+  assert !verifies_copy(dynamic, CopyRange(stride: 4, ..r))
+  assert !verifies_copy(dynamic, CopyRange(target: Js, ..r))
 }
 
 # ---- Joins of texts and of Bytes ----

@@ -1019,16 +1019,26 @@ fn resolve(t: FactTable, site: String, supplied: Bool, ready: fn(Payload) -> Opt
       } else if !supplied {
         retire(t, site, ProofUnknown)
       } else {
-        found = ready(pending)
-        (found, Option.and_then(found, site_in)) match {
-          (Some(payload), Some(s)) where s.is_valid && s.name == site && f.kind == first_kind(s.op) -> {
-            resolved_at(t, f, s.op, s.target, payload)
-          }
-          _ -> retire(t, site, ProofRefuted)
-        }
+        resolve_payload(t, site, f, pending, ready)
       }
     }
     _ -> t
+  }
+}
+
+fn resolve_payload(
+  t: FactTable,
+  site: String,
+  f: Fact,
+  pending: Payload,
+  ready: fn(Payload) -> Option[Payload],
+) -> FactTable {
+  found = ready(pending)
+  (found, Option.and_then(found, site_in)) match {
+    (Some(payload), Some(s)) where s.is_valid && s.name == site && f.kind == first_kind(s.op) -> {
+      resolved_at(t, f, s.op, s.target, payload)
+    }
+    _ -> retire(t, site, ProofRefuted)
   }
 }
 
@@ -1052,7 +1062,7 @@ fn evidence(t: FactTable, site: String, op: FastPathOpKind, target: Target, ids:
           _ -> IrFastPath.required_facts(op, target)
         }
         # Each requirement needs a fact of its own, and the site may have no others.
-        if (s.op != op || s.target != target || s.name != site || !s.is_valid
+        if (wrong_site(s, op, target, site)
           || List.length(ids) != List.length(kinds) || count_at(t, site) + 1 != List.length(ids)
           || !IrFastPath.are_distinct(ids)) {
           Refuted
@@ -1067,22 +1077,42 @@ fn evidence(t: FactTable, site: String, op: FastPathOpKind, target: Target, ids:
   }
 }
 
+fn wrong_site(s: Site, op: FastPathOpKind, target: Target, site: String) -> Bool {
+  s.op != op || s.target != target || s.name != site || !s.is_valid
+}
+
 ## True if the fact `key` is one of this kind, about the same site as `first`.
 fn proves(t: FactTable, first: Fact, op: FastPathOpKind, key: String, kind: FactKind) -> Bool {
   Table.get(t.entries, key) match {
     Some(Valid(f)) where f.kind == kind && current(t, f) -> f.payload match {
-      ArrayEqStd -> kind == VerifiedStdContract && op == BulkByteCompare && f.scope == ValueOnly
-        && key == ARRAY_EQ_STD && key == first.provenance.declaration
-      ConcatStd(k) -> kind == VerifiedStdContract && k == op && f.scope == ValueOnly
-        && key == concat_std(op) && key == first.provenance.declaration
-      Library(c, _) -> (!(op == StringConcatN || op == BytesConcatN) || has_contract(t, concat_std(op)))
-        && op != BulkByteCompare && kind == VerifiedStdContract && c == contract_of(op) && f.scope == ValueOnly
-        && key == IrContract.declaration(c) && key == first.provenance.declaration
-      _ -> f.site == first.site && f.scope == ReprReady && f.provenance == first.provenance
-        && f.origin == origin(kind) && f.payload == first.payload
+      ArrayEqStd -> proves_array_contract(f, first, op, key, kind)
+      ConcatStd(k) -> proves_concat_contract(k, f, first, op, key, kind)
+      Library(c, _) -> proves_library_contract(t, c, f, first, op, key, kind)
+      _ -> proves_representation(f, first, kind)
     }
     _ -> False
   }
+}
+
+fn proves_array_contract(f: Fact, first: Fact, op: FastPathOpKind, key: String, kind: FactKind) -> Bool {
+  kind == VerifiedStdContract && op == BulkByteCompare && f.scope == ValueOnly
+    && key == ARRAY_EQ_STD && key == first.provenance.declaration
+}
+
+fn proves_concat_contract(k: FastPathOpKind, f: Fact, first: Fact, op: FastPathOpKind, key: String, kind: FactKind) -> Bool {
+  kind == VerifiedStdContract && k == op && f.scope == ValueOnly
+    && key == concat_std(op) && key == first.provenance.declaration
+}
+
+fn proves_library_contract(t: FactTable, c: Contract, f: Fact, first: Fact, op: FastPathOpKind, key: String, kind: FactKind) -> Bool {
+  (!(op == StringConcatN || op == BytesConcatN) || has_contract(t, concat_std(op)))
+    && op != BulkByteCompare && kind == VerifiedStdContract && c == contract_of(op) && f.scope == ValueOnly
+    && key == IrContract.declaration(c) && key == first.provenance.declaration
+}
+
+fn proves_representation(f: Fact, first: Fact, kind: FactKind) -> Bool {
+  f.site == first.site && f.scope == ReprReady && f.provenance == first.provenance
+    && f.origin == origin(kind) && f.payload == first.payload
 }
 
 pub fn satisfies_required(t: FactTable, site: String, op: FastPathOpKind, target: Target) -> Bool {
@@ -1284,62 +1314,78 @@ pub fn consistent(t: FactTable, resolved: Bool) -> Bool {
     _ -> None
   })
   # Reconstruct site and function counts independently of the incremental updates.
-  expected = List.fold(valid, from: empty(), f: |acc, f| {
-    n = count_at(acc, f.site)
-    next = FactTable(sites: Table.insert(acc.sites, f.site, n + 1), ..acc)
-    name = f.provenance.fn_symbol
-    if n != 0 {
-      next
-    } else {
-      f.payload match {
-        Library(_, owners) -> List.fold(owners, from: adjust(next, name, 0, 0, 0, 1),
-          f: |a, owner| adjust(a, owner, 0, 1, 0, 0))
-        Pending(_) -> adjust(next, name, 1, 0, 0, 1)
-        ConcatStd(_) -> adjust(next, name, 0, 0, 0, 1)
-        PendingConcat(_) -> adjust(next, name, 1, 0, 0, 1)
-        ArrayEqStd -> adjust(next, name, 0, 0, 0, 1)
-        PendingCompare(_) -> adjust(next, name, 1, 0, 0, 1)
-        PendingDense(_) -> adjust(next, name, 1, 0, 0, 1)
-        PendingScan(_) -> adjust(next, name, 1, 0, 0, 1)
-        PendingCopy(_) -> adjust(next, name, 1, 0, 0, 1)
-        _ -> Table.get(t.plans, f.site) match {
-          Some(Consumed(..)) -> adjust(next, name, 0, 1, 1, 1)
-          Some(Selected(..)) -> adjust(next, name, 0, 1, 0, 1)
-          _ -> adjust(next, name, 0, 0, 0, 1)
-        }
-      }
-    }
-  })
+  expected = List.fold(valid, from: empty(), f: |acc, f| recount_fact(t, acc, f))
   names = List.append(Table.keys(t.headers), Table.keys(expected.headers))
-  plans_ok = List.all(Table.keys(t.plans), |site| Table.get(t.plans, site) match {
+  plans_ok = consistent_plans(t, expected, resolved)
+  plans_ok && List.length(valid) == t.live && reverse_edges_agree(t, valid)
+    && List.all(names, |name| counters(t, name) == counters(expected, name))
+    && List.all(Table.keys(t.sites), |site| count_at(t, site) > 0 && count_at(t, site) == count_at(expected, site))
+    && List.all(valid, |f| consistent_fact(t, expected, f, resolved))
+}
+
+fn consistent_plans(t: FactTable, expected: FactTable, resolved: Bool) -> Bool {
+  List.all(Table.keys(t.plans), |site| Table.get(t.plans, site) match {
     Some(PendingRepr(..)) -> !resolved && count_at(expected, site) == 1
     Some(Materialized(_)) -> !resolved && count_at(expected, site) > 0
     Some(Selected(..)) -> !resolved && count_at(expected, site) > 0
     Some(Consumed(_, _, ids)) -> count_at(expected, site) > 0 && List.length(ids) == count_at(expected, site) + 1
     _ -> count_at(expected, site) == 0
   })
-  plans_ok && List.length(valid) == t.live && reverse_edges_agree(t, valid)
-    && List.all(names, |name| counters(t, name) == counters(expected, name))
-    && List.all(Table.keys(t.sites), |site| count_at(t, site) > 0 && count_at(t, site) == count_at(expected, site))
-    && List.all(valid, |f| {
-      current(t, f) && count_at(t, f.site) == count_at(expected, f.site)
-        && (f.payload match {
-          Library(..) -> f.scope == ValueOnly && f.kind == VerifiedStdContract
-          Pending(_) -> !resolved && f.scope == NeedsRepr && Table.contains(t.plans, f.site)
-          ConcatStd(op) -> f.site == concat_std(op) && f.scope == ValueOnly && f.kind == VerifiedStdContract
-          PendingConcat(_) -> !resolved && f.scope == NeedsRepr && Table.contains(t.plans, f.site)
-          ArrayEqStd -> f.site == ARRAY_EQ_STD && f.scope == ValueOnly && f.kind == VerifiedStdContract
-          PendingCompare(_) -> !resolved && f.scope == NeedsRepr && Table.contains(t.plans, f.site)
-          PendingDense(_) -> !resolved && f.scope == NeedsRepr && Table.contains(t.plans, f.site)
-          PendingScan(_) -> !resolved && f.scope == NeedsRepr && Table.contains(t.plans, f.site)
-          PendingCopy(_) -> !resolved && f.scope == NeedsRepr && Table.contains(t.plans, f.site)
-          _ -> f.scope == ReprReady && Table.contains(t.plans, f.site) && (site_in(f.payload) match {
-            Some(s) -> f.site == s.name
-              && (!resolved || f.kind != first_kind(s.op) || verdict_at(t, f.site, f.payload) == Proved)
-            None -> False
-          })
-        })
+}
+
+fn consistent_fact(t: FactTable, expected: FactTable, f: Fact, resolved: Bool) -> Bool {
+  current(t, f) && count_at(t, f.site) == count_at(expected, f.site)
+    && (f.payload match {
+      Library(..) -> f.scope == ValueOnly && f.kind == VerifiedStdContract
+      Pending(_) -> consistent_pending(t, f, resolved)
+      ConcatStd(op) -> f.site == concat_std(op) && f.scope == ValueOnly && f.kind == VerifiedStdContract
+      PendingConcat(_) -> consistent_pending(t, f, resolved)
+      ArrayEqStd -> f.site == ARRAY_EQ_STD && f.scope == ValueOnly && f.kind == VerifiedStdContract
+      PendingCompare(_) -> consistent_pending(t, f, resolved)
+      PendingDense(_) -> consistent_pending(t, f, resolved)
+      PendingScan(_) -> consistent_pending(t, f, resolved)
+      PendingCopy(_) -> consistent_pending(t, f, resolved)
+      _ -> consistent_ready(t, f, resolved)
     })
+}
+
+fn consistent_pending(t: FactTable, f: Fact, resolved: Bool) -> Bool {
+  !resolved && f.scope == NeedsRepr && Table.contains(t.plans, f.site)
+}
+
+fn consistent_ready(t: FactTable, f: Fact, resolved: Bool) -> Bool {
+  f.scope == ReprReady && Table.contains(t.plans, f.site) && (site_in(f.payload) match {
+    Some(s) -> f.site == s.name
+      && (!resolved || f.kind != first_kind(s.op) || verdict_at(t, f.site, f.payload) == Proved)
+    None -> False
+  })
+}
+
+fn recount_fact(t: FactTable, acc: FactTable, f: Fact) -> FactTable {
+  n = count_at(acc, f.site)
+  next = FactTable(sites: Table.insert(acc.sites, f.site, n + 1), ..acc)
+  name = f.provenance.fn_symbol
+  if n != 0 {
+    next
+  } else {
+    f.payload match {
+      Library(_, owners) -> List.fold(owners, from: adjust(next, name, 0, 0, 0, 1),
+        f: |a, owner| adjust(a, owner, 0, 1, 0, 0))
+      Pending(_) -> adjust(next, name, 1, 0, 0, 1)
+      ConcatStd(_) -> adjust(next, name, 0, 0, 0, 1)
+      PendingConcat(_) -> adjust(next, name, 1, 0, 0, 1)
+      ArrayEqStd -> adjust(next, name, 0, 0, 0, 1)
+      PendingCompare(_) -> adjust(next, name, 1, 0, 0, 1)
+      PendingDense(_) -> adjust(next, name, 1, 0, 0, 1)
+      PendingScan(_) -> adjust(next, name, 1, 0, 0, 1)
+      PendingCopy(_) -> adjust(next, name, 1, 0, 0, 1)
+      _ -> Table.get(t.plans, f.site) match {
+        Some(Consumed(..)) -> adjust(next, name, 0, 1, 1, 1)
+        Some(Selected(..)) -> adjust(next, name, 0, 1, 0, 1)
+        _ -> adjust(next, name, 0, 0, 0, 1)
+      }
+    }
+  }
 }
 
 @test

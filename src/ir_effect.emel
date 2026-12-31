@@ -389,48 +389,59 @@ fn ends(vars: List[Int], body: Core, turns: List[Turn]) -> Bool {
   (
     List.is_empty(turns)
       || List.any(List.enumerate(vars), |(i, v)| {
-        every = |f| {
-          List.all(turns, |t| {
-            List.get(t.args, i) match {
-              Some(next) -> f(value_in(t.facts, next), t.facts)
-              None       -> False
-            }
-          })
-        }
+        every = |f| every_turn(turns, i, f)
         step = |op| Prim(op, [Local(v), Num(1)])
-        ends_at = |limit| {
-          fixed(limit)
-            && List.all(turns, |t| {
-              List.any(
-                t.facts.other,
-                |(a, b)| (a, b) == (Local(v), limit) || (a, b) == (limit, Local(v)),
-              )
-            })
-        }
-        meets = || List.any(List.take(turns, 1), |t| {
-          List.any(
-            t.facts.other,
-            |(a, b)| (a == Local(v) && ends_at(b)) || (b == Local(v) && ends_at(a)),
-          )
-        })
         (
-          every(|next, facts| {
-            next match {
-              Local(n) -> List.any(facts.parts, |p| p == (n, v))
-              _        -> False
-            }
-          })
-            || every(|next, facts| {
-              next == step("+") && List.any(facts.less, |(a, b)| a == Local(v) && fixed(b))
-            })
-            || every(|next, facts| {
-              next == step("-") && List.any(facts.less, |(a, b)| b == Local(v) && fixed(a))
-            })
+          every(|next, facts| descends(next, facts, v))
+            || every(|next, facts| moves_up(next, facts, v, fixed))
+            || every(|next, facts| moves_down(next, facts, v, fixed))
             || ((every(|next, _| next == step("+")) || every(|next, _| next == step("-")))
-              && meets())
+              && meets_fixed_limit(v, turns, fixed))
         )
       })
   )
+}
+
+fn moves_up(next: Core, facts: Facts, v: Int, fixed: fn(Core) -> Bool) -> Bool {
+  next == Prim("+", [Local(v), Num(1)]) && List.any(facts.less, |(a, b)| a == Local(v) && fixed(b))
+}
+
+fn moves_down(next: Core, facts: Facts, v: Int, fixed: fn(Core) -> Bool) -> Bool {
+  next == Prim("-", [Local(v), Num(1)]) && List.any(facts.less, |(a, b)| b == Local(v) && fixed(a))
+}
+
+fn descends(next: Core, facts: Facts, v: Int) -> Bool {
+  next match {
+    Local(n) -> List.any(facts.parts, |p| p == (n, v))
+    _        -> False
+  }
+}
+
+fn every_turn(turns: List[Turn], i: Int, f: fn(Core, Facts) -> Bool) -> Bool {
+  List.all(turns, |t| {
+    List.get(t.args, i) match {
+      Some(next) -> f(value_in(t.facts, next), t.facts)
+      None       -> False
+    }
+  })
+}
+
+fn meets_fixed_limit(v: Int, turns: List[Turn], fixed: fn(Core) -> Bool) -> Bool {
+  ends_at = |limit| {
+    fixed(limit)
+      && List.all(turns, |t| {
+        List.any(
+          t.facts.other,
+          |(a, b)| (a, b) == (Local(v), limit) || (a, b) == (limit, Local(v)),
+        )
+      })
+  }
+  List.any(List.take(turns, 1), |t| {
+    List.any(
+      t.facts.other,
+      |(a, b)| (a == Local(v) && ends_at(b)) || (b == Local(v) && ends_at(a)),
+    )
+  })
 }
 
 ## True if `e` has the same value in every turn.

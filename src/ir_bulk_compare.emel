@@ -249,28 +249,7 @@ fn lower_body(w: KnownCompare, f: CoreFn, ps: Proofs, is_const: Bool) -> (Option
         Compare(op, ty, left, right) where (
           (op == "==" || op == "!=") && st.locals + NUMBERS <= OptPolicy.MOST_NUMBERS
         ) -> {
-          array_compare_of(ty) match {
-            Some(elem) where verified_builtin_array_eq(w.globals, elem) -> {
-              if unit_elem(elem) {
-                next = Proofs(adopted: st.proofs.adopted + 1, ..st.proofs)
-                (lowered_units(op, left, right, st.number, st.number + 1),
-                  Room(next, st.number + NUMBERS, st.locals + NUMBERS))
-              } else {
-                claim_for(w, ty, st.proofs.next) match {
-                  Some(claim) -> with_word(w, st.proofs, is_const, f.name, claim) match {
-                    (Some(proofs), _) -> {
-                      (lowered_words(op, left, right, st.number, st.number + 1, claim.site),
-                        Room(proofs, st.number + NUMBERS, st.locals + NUMBERS))
-                    }
-                    (None, None) -> (e, st)
-                    (None, ds) -> (e, Room(proofs: Proofs(diagnostics: ds, ..st.proofs), ..st))
-                  }
-                  None -> (e, st)
-                }
-              }
-            }
-            _ -> (e, st)
-          }
+          lower_array_compare(w, f, is_const, e, st, op, ty, left, right)
         }
         _ -> (e, st)
       },
@@ -286,6 +265,41 @@ fn lower_body(w: KnownCompare, f: CoreFn, ps: Proofs, is_const: Bool) -> (Option
         ps.next, room.proofs.next, IrFacts.compare_site)
       (None, Proofs(diagnostics: ds, ..ps))
     }
+  }
+}
+
+fn lower_array_compare(
+  w: KnownCompare,
+  f: CoreFn,
+  is_const: Bool,
+  e: Core,
+  st: Room,
+  op: String,
+  ty: Ty,
+  left: Core,
+  right: Core,
+) -> (Core, Room) {
+  array_compare_of(ty) match {
+    Some(elem) where verified_builtin_array_eq(w.globals, elem) -> {
+      if unit_elem(elem) {
+        next = Proofs(adopted: st.proofs.adopted + 1, ..st.proofs)
+        (lowered_units(op, left, right, st.number, st.number + 1),
+          Room(next, st.number + NUMBERS, st.locals + NUMBERS))
+      } else {
+        claim_for(w, ty, st.proofs.next) match {
+          Some(claim) -> with_word(w, st.proofs, is_const, f.name, claim) match {
+            (Some(proofs), _) -> {
+              (lowered_words(op, left, right, st.number, st.number + 1, claim.site),
+                Room(proofs, st.number + NUMBERS, st.locals + NUMBERS))
+            }
+            (None, None) -> (e, st)
+            (None, ds) -> (e, Room(proofs: Proofs(diagnostics: ds, ..st.proofs), ..st))
+          }
+          None -> (e, st)
+        }
+      }
+    }
+    _ -> (e, st)
   }
 }
 

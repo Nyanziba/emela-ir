@@ -220,7 +220,7 @@ fn inline_all(program: Program, limits: Limits, target: Target, entry: String, k
       (Some(f), Some(_)) where keep(f) -> acc
       (Some(f), Some(s)) -> {
         is_cyclic = Table.contains(order.cyclic, name)
-        is_taken_apart = takes_apart && is_cyclic && SelfRec.is_candidate(f)
+        is_taken_apart = takes_recursive_body(takes_apart, is_cyclic, f)
         limits = if is_cyclic && takes_apart { in_recursion(cx.limits) } else { cx.limits }
         g = improved(Context(limits:, ..cx), f, s, is_cyclic, is_taken_apart, target)
         places = number_in(order.places, name)
@@ -236,16 +236,7 @@ fn inline_all(program: Program, limits: Limits, target: Target, entry: String, k
       }
       (None, Some(s)) -> Table.get(program.consts, name) match {
         Some(c) -> {
-          c = improved(cx, c, s, False, False, target).f
-          consts = if is_constant(c.body) {
-            Table.insert(cx.consts, name, c.body)
-          } else {
-            cx.consts
-          }
-          (
-            Program(program.functions, Table.insert(program.consts, name, c)),
-            Context(consts:, ..cx),
-          )
+          improve_constant(program, cx, name, c, s, target)
         }
         None -> acc
       }
@@ -253,6 +244,30 @@ fn inline_all(program: Program, limits: Limits, target: Target, entry: String, k
     }
   })
   program
+}
+
+fn takes_recursive_body(takes_apart: Bool, is_cyclic: Bool, f: CoreFn) -> Bool {
+  takes_apart && is_cyclic && SelfRec.is_candidate(f)
+}
+
+fn improve_constant(
+  program: Program,
+  cx: Context,
+  name: String,
+  c: CoreFn,
+  s: Survey,
+  target: Target,
+) -> (Program, Context) {
+  c = improved(cx, c, s, False, False, target).f
+  consts = if is_constant(c.body) {
+    Table.insert(cx.consts, name, c.body)
+  } else {
+    cx.consts
+  }
+  (
+    Program(program.functions, Table.insert(program.consts, name, c)),
+    Context(consts:, ..cx),
+  )
 }
 
 ## True for a constant, and for an object of constants.

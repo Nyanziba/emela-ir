@@ -495,54 +495,70 @@ pub fn validate_imports(g: Globals, scope: Scope, module: Module) -> () fails Co
           items match {
             [] -> ()
             [item, ..irest] -> {
-              q = "#{imp.module}.#{item}"
-              if imp.module == module.name {
-                exists = (
-                  Table.contains(g.types, q)
-                    || Table.contains(g.traits, q)
-                    || Table.contains(g.functions, q)
-                    || Table.contains(g.consts, q)
-                    || Table.contains(g.constructors, q)
-                )
-                if !exists {
-                  fail CompileError(imp.at, "there is no `#{item}` in `#{imp.module}`")
-                }
-              } else {
-                pub_type = Table.get(g.types, q) |> Option.map(|t| t.is_pub) |> Option.or(False)
-                pub_trait = Table.get(g.traits, q) |> Option.map(|t| t.is_pub) |> Option.or(False)
-                pub_fn = Table.get(g.functions, q) |> Option.map(|f| f.is_pub) |> Option.or(False)
-                pub_const = Table.get(g.consts, q) |> Option.map(|c| c.is_pub) |> Option.or(False)
-                pub_ctor = Table.get(g.constructors, q) match {
-                  Some(c) -> Table.get(g.types, c.type_name) match {
-                    Some(t) -> t.is_pub && !t.is_opaque
-                    None    -> False
-                  }
-                  None -> False
-                }
-                if !(pub_type || pub_trait || pub_fn || pub_const || pub_ctor) {
-                  if Table.contains(g.traits, q) {
-                    fail CompileError(imp.at, "the trait `#{item}` in `#{imp.module}` is private")
-                  } else if Table.contains(g.types, q) {
-                    fail CompileError(imp.at, "the type `#{item}` in `#{imp.module}` is private")
-                  } else if Table.contains(g.functions, q) {
-                    fail CompileError(imp.at, "the function `#{item}` in `#{imp.module}` is private")
-                  } else if Table.contains(g.consts, q) {
-                    fail CompileError(imp.at, "the constant `#{item}` in `#{imp.module}` is private")
-                  } else if Table.contains(g.constructors, q) {
-                    fail CompileError(imp.at, "the constructor `#{item}` in `#{imp.module}` is private")
-                  } else {
-                    refuse_lost(scope, Some(q), imp.at)
-                    refuse_lost(scope, Some(constructor_key(q)), imp.at)
-                    fail CompileError(imp.at, "there is no `#{item}` in `#{imp.module}`")
-                  }
-                }
-              }
+              validate_import_item(g, scope, module, imp, item)
               go_items(irest)
             }
           }
         }
         go_imps(more)
       }
+    }
+  }
+}
+
+fn import_exists(g: Globals, q: String) -> Bool {
+  (
+    Table.contains(g.types, q)
+      || Table.contains(g.traits, q)
+      || Table.contains(g.functions, q)
+      || Table.contains(g.consts, q)
+      || Table.contains(g.constructors, q)
+  )
+}
+
+fn import_public(g: Globals, q: String) -> Bool {
+  pub_type = Table.get(g.types, q) |> Option.map(|t| t.is_pub) |> Option.or(False)
+  pub_trait = Table.get(g.traits, q) |> Option.map(|t| t.is_pub) |> Option.or(False)
+  pub_fn = Table.get(g.functions, q) |> Option.map(|f| f.is_pub) |> Option.or(False)
+  pub_const = Table.get(g.consts, q) |> Option.map(|c| c.is_pub) |> Option.or(False)
+  pub_ctor = Table.get(g.constructors, q) match {
+    Some(c) -> Table.get(g.types, c.type_name) match {
+      Some(t) -> t.is_pub && !t.is_opaque
+      None    -> False
+    }
+    None -> False
+  }
+  pub_type || pub_trait || pub_fn || pub_const || pub_ctor
+}
+
+fn reject_import(g: Globals, scope: Scope, imp: Import, item: String, q: String) -> () fails CompileError {
+  if Table.contains(g.traits, q) {
+    fail CompileError(imp.at, "the trait `#{item}` in `#{imp.module}` is private")
+  } else if Table.contains(g.types, q) {
+    fail CompileError(imp.at, "the type `#{item}` in `#{imp.module}` is private")
+  } else if Table.contains(g.functions, q) {
+    fail CompileError(imp.at, "the function `#{item}` in `#{imp.module}` is private")
+  } else if Table.contains(g.consts, q) {
+    fail CompileError(imp.at, "the constant `#{item}` in `#{imp.module}` is private")
+  } else if Table.contains(g.constructors, q) {
+    fail CompileError(imp.at, "the constructor `#{item}` in `#{imp.module}` is private")
+  } else {
+    refuse_lost(scope, Some(q), imp.at)
+    refuse_lost(scope, Some(constructor_key(q)), imp.at)
+    fail CompileError(imp.at, "there is no `#{item}` in `#{imp.module}`")
+  }
+}
+
+fn validate_import_item(g: Globals, scope: Scope, module: Module, imp: Import, item: String) -> () fails CompileError {
+  q = "#{imp.module}.#{item}"
+  if imp.module == module.name {
+    exists = import_exists(g, q)
+    if !exists {
+      fail CompileError(imp.at, "there is no `#{item}` in `#{imp.module}`")
+    }
+  } else {
+    if !import_public(g, q) {
+      reject_import(g, scope, imp, item, q)
     }
   }
 }
@@ -1151,110 +1167,8 @@ fn type_of_fn_sig(
       (tuple_of(ts), acc1)
     }
     Arrow(ps, r, uses_, fails_clause) -> {
-      (io_id, acc1) = allowed(ctx.params, uses_) match {
-        Nothing -> {
-          id = acc.next_io
-          sink = PureSink(
-            id,
-            [],
-            False,
-            ctx.scope.module,
-            ctx.at,
-            "functions with `uses {}` cannot use effect `Io`",
-          )
-          (id, FnSigAcc(next_io: id + 1, pure_sinks: [sink, ..acc.pure_sinks], ..acc))
-        }
-        EffectsOf(name) -> {
-          (index, acc) = lookup_or_alloc_named_io(acc, name)
-          (0 - (index + 1), acc)
-        }
-        Anything -> {
-          q = acc.next_q_io
-          rigid1 = if is_rigid { [q - 1, ..acc.rigid_io_rev] } else { acc.rigid_io_rev }
-          pos1 = if is_rigid && positive {
-            [q - 1, ..acc.positive_io_rev]
-          } else {
-            acc.positive_io_rev
-          }
-          (0 - q, FnSigAcc(next_q_io: q + 1, rigid_io_rev: rigid1, positive_io_rev: pos1, ..acc))
-        }
-      }
-      (fail_id, acc2) = fails_clause match {
-        None -> {
-          qf = acc1.next_q_fail
-          rf1 = if is_rigid { [qf - 1, ..acc1.rigid_fail_rev] } else { acc1.rigid_fail_rev }
-          pf1 = if is_rigid && positive { [qf - 1, ..acc1.positive_fail_rev] } else { acc1.positive_fail_rev }
-          (
-            0 - qf,
-            FnSigAcc(next_q_fail: qf + 1, rigid_fail_rev: rf1, positive_fail_rev: pf1, ..acc1),
-          )
-        }
-        Some([]) -> {
-          fid = acc1.next_fail
-          fsink = FailSinkSpec(
-            fid,
-            [],
-            [],
-            [],
-            False,
-            ctx.scope.module,
-            ctx.at,
-            "functions with `fails {}` cannot fail",
-          )
-          (fid, FnSigAcc(next_fail: fid + 1, fail_sinks: [fsink, ..acc1.fail_sinks], ..acc1))
-        }
-        Some(fnames) -> {
-          (tags, vars) = classify_fail_names(ctx.g, ctx.scope, ctx.params, fnames, ctx.at, [], [])
-          (tags, vars) match {
-            ([], [vname]) -> {
-              (q_idx, acc_v) = lookup_or_alloc_named_fail(acc1, vname)
-              (0 - (q_idx + 1), acc_v)
-            }
-            (_, []) -> {
-              fid = acc1.next_fail
-              fsink = FailSinkSpec(
-                fid,
-                tags,
-                [],
-                [],
-                False,
-                ctx.scope.module,
-                ctx.at,
-                "function raises an error outside its `fails` clause",
-              )
-              seeds1 = List.fold(tags, from: acc1.fail_seeds, f: |sd, tg| {
-                [FailSeed(fid, tg, ctx.scope.module, ctx.at), ..sd]
-              })
-              (
-                fid,
-                FnSigAcc(
-                  next_fail: fid + 1,
-                  fail_sinks: [fsink, ..acc1.fail_sinks],
-                  fail_seeds: seeds1,
-                  ..acc1
-                ),
-              )
-            }
-            (_, _) -> {
-              # Mixed concrete tags + named error-set type param(s), e.g. `fails Timeout | E`.
-              (v_qs_rev, acc_vs) = List.fold(vars, from: ([], acc1), f: |(qs, a), vn| {
-                (qi, a1) = lookup_or_alloc_named_fail(a, vn)
-                ([qi, ..qs], a1)
-              })
-              qf = acc_vs.next_q_fail
-              link = FailParamLink(qf - 1, List.reverse(v_qs_rev), tags)
-              (
-                0 - qf,
-                FnSigAcc(
-                  next_q_fail: qf + 1,
-                  fail_links_rev: [link, ..acc_vs.fail_links_rev],
-                  ..acc_vs
-                ),
-              )
-            }
-          }
-        }
-      }
+      (io_id, acc1) = signature_io(ctx, uses_, is_rigid, positive, acc)
+      (fail_id, acc2) = signature_fail(ctx, fails_clause, is_rigid, positive, acc1)
       (from, acc3) = types_of_fn_sig(ctx, ps, is_rigid, !positive, acc2, [])
       (ret, acc4) = type_of_fn_sig(ctx, r, is_rigid, positive, acc3)
       (Fun(from, ret, io_id, fail_id), acc4)
@@ -1274,6 +1188,128 @@ fn type_of_fn_sig(
         }
         (ts, acc1) = types_of_fn_sig(ctx, args, is_rigid, positive, acc, [])
         (Con(t.name, ts), acc1)
+      }
+    }
+  }
+}
+
+fn signature_io(
+  ctx: FnSigCtx,
+  uses_: Option[Uses],
+  is_rigid: Bool,
+  positive: Bool,
+  acc: FnSigAcc,
+) -> (Int, FnSigAcc) fails CompileError {
+  allowed(ctx.params, uses_) match {
+    Nothing -> {
+      id = acc.next_io
+      sink = PureSink(
+        id,
+        [],
+        False,
+        ctx.scope.module,
+        ctx.at,
+        "functions with `uses {}` cannot use effect `Io`",
+      )
+      (id, FnSigAcc(next_io: id + 1, pure_sinks: [sink, ..acc.pure_sinks], ..acc))
+    }
+    EffectsOf(name) -> {
+      (index, acc) = lookup_or_alloc_named_io(acc, name)
+      (0 - (index + 1), acc)
+    }
+    Anything -> {
+      q = acc.next_q_io
+      rigid1 = if is_rigid { [q - 1, ..acc.rigid_io_rev] } else { acc.rigid_io_rev }
+      pos1 = if is_rigid && positive {
+        [q - 1, ..acc.positive_io_rev]
+      } else {
+        acc.positive_io_rev
+      }
+      (0 - q, FnSigAcc(next_q_io: q + 1, rigid_io_rev: rigid1, positive_io_rev: pos1, ..acc))
+    }
+  }
+}
+
+fn signature_fail(
+  ctx: FnSigCtx,
+  fails_clause: Option[List[Name]],
+  is_rigid: Bool,
+  positive: Bool,
+  acc1: FnSigAcc,
+) -> (Int, FnSigAcc) fails CompileError {
+  fails_clause match {
+    None -> {
+      qf = acc1.next_q_fail
+      rf1 = if is_rigid { [qf - 1, ..acc1.rigid_fail_rev] } else { acc1.rigid_fail_rev }
+      pf1 = if is_rigid && positive { [qf - 1, ..acc1.positive_fail_rev] } else { acc1.positive_fail_rev }
+      (
+        0 - qf,
+        FnSigAcc(next_q_fail: qf + 1, rigid_fail_rev: rf1, positive_fail_rev: pf1, ..acc1),
+      )
+    }
+    Some([]) -> {
+      fid = acc1.next_fail
+      fsink = FailSinkSpec(
+        fid,
+        [],
+        [],
+        [],
+        False,
+        ctx.scope.module,
+        ctx.at,
+        "functions with `fails {}` cannot fail",
+      )
+      (fid, FnSigAcc(next_fail: fid + 1, fail_sinks: [fsink, ..acc1.fail_sinks], ..acc1))
+    }
+    Some(fnames) -> {
+      (tags, vars) = classify_fail_names(ctx.g, ctx.scope, ctx.params, fnames, ctx.at, [], [])
+      (tags, vars) match {
+        ([], [vname]) -> {
+          (q_idx, acc_v) = lookup_or_alloc_named_fail(acc1, vname)
+          (0 - (q_idx + 1), acc_v)
+        }
+        (_, []) -> {
+          fid = acc1.next_fail
+          fsink = FailSinkSpec(
+            fid,
+            tags,
+            [],
+            [],
+            False,
+            ctx.scope.module,
+            ctx.at,
+            "function raises an error outside its `fails` clause",
+          )
+          seeds1 = List.fold(tags, from: acc1.fail_seeds, f: |sd, tg| {
+            [FailSeed(fid, tg, ctx.scope.module, ctx.at), ..sd]
+          })
+          (
+            fid,
+            FnSigAcc(
+              next_fail: fid + 1,
+              fail_sinks: [fsink, ..acc1.fail_sinks],
+              fail_seeds: seeds1,
+              ..acc1
+            ),
+          )
+        }
+        (_, _) -> {
+          # Mixed concrete tags + named error-set type param(s), e.g. `fails Timeout | E`.
+          (v_qs_rev, acc_vs) = List.fold(vars, from: ([], acc1), f: |(qs, a), vn| {
+            (qi, a1) = lookup_or_alloc_named_fail(a, vn)
+            ([qi, ..qs], a1)
+          })
+          qf = acc_vs.next_q_fail
+          link = FailParamLink(qf - 1, List.reverse(v_qs_rev), tags)
+          (
+            0 - qf,
+            FnSigAcc(
+              next_q_fail: qf + 1,
+              fail_links_rev: [link, ..acc_vs.fail_links_rev],
+              ..acc_vs
+            ),
+          )
+        }
       }
     }
   }
@@ -1347,63 +1383,7 @@ pub fn type_of_local(
         acc.pure_sinks
       }
       acc1 = LocalTypeAcc(next_io: io_id + 1, pure_sinks: ps1, ..acc)
-      (fl_id, acc2) = fails_clause match {
-        None -> (acc1.next_fail, LocalTypeAcc(next_fail: acc1.next_fail + 1, ..acc1))
-        Some([]) -> {
-          fid = acc1.next_fail
-          fsink = FailSinkSpec(
-            fid,
-            [],
-            [],
-            [],
-            False,
-            scope.module,
-            at,
-            "functions with `fails {}` cannot fail",
-          )
-          (fid, LocalTypeAcc(next_fail: fid + 1, fail_sinks: [fsink, ..acc1.fail_sinks], ..acc1))
-        }
-        Some(fnames) -> {
-          (tags, vars) = classify_fail_names(g, scope, params, fnames, at, [], [])
-          (tags, vars) match {
-            ([], [vname]) -> List.find(acc1.named_fails, |(n, _)| n == vname) match {
-              Some((_, vid)) -> (vid, acc1)
-              None -> {
-                fid = acc1.next_fail
-                (fid, LocalTypeAcc(next_fail: fid + 1, ..acc1))
-              }
-            }
-            _ -> {
-              fid = acc1.next_fail
-              v_ids = List.filter_map(vars, |vn| {
-                List.find(acc1.named_fails, |(n, _)| n == vn) |> Option.map(|(_, vid)| vid)
-              })
-              fsink = FailSinkSpec(
-                fid,
-                tags,
-                v_ids,
-                [],
-                False,
-                scope.module,
-                at,
-                "function raises an error outside its `fails` clause",
-              )
-              seeds1 = List.fold(tags, from: acc1.fail_seeds, f: |sd, tg| {
-                [FailSeed(fid, tg, scope.module, at), ..sd]
-              })
-              (
-                fid,
-                LocalTypeAcc(
-                  next_fail: fid + 1,
-                  fail_sinks: [fsink, ..acc1.fail_sinks],
-                  fail_seeds: seeds1,
-                  ..acc1
-                ),
-              )
-            }
-          }
-        }
-      }
+      (fl_id, acc2) = local_type_failure(g, scope, params, at, fails_clause, acc1)
       (from, acc3) = types_of_local(g, scope, params, self_ty, ps, at, acc2, [])
       (ret, acc4) = type_of_local(g, scope, params, self_ty, r, at, acc3)
       (Fun(from, ret, io_id, fl_id), acc4)
@@ -1426,6 +1406,73 @@ pub fn type_of_local(
         }
         (ts, acc1) = types_of_local(g, scope, params, self_ty, args, at, acc, [])
         (Con(t.name, ts), acc1)
+      }
+    }
+  }
+}
+
+fn local_type_failure(
+  g: Globals,
+  scope: Scope,
+  params: List[String],
+  at: Int,
+  fails_clause: Option[List[Name]],
+  acc1: LocalTypeAcc,
+) -> (Int, LocalTypeAcc) fails CompileError {
+  fails_clause match {
+    None -> (acc1.next_fail, LocalTypeAcc(next_fail: acc1.next_fail + 1, ..acc1))
+    Some([]) -> {
+      fid = acc1.next_fail
+      fsink = FailSinkSpec(
+        fid,
+        [],
+        [],
+        [],
+        False,
+        scope.module,
+        at,
+        "functions with `fails {}` cannot fail",
+      )
+      (fid, LocalTypeAcc(next_fail: fid + 1, fail_sinks: [fsink, ..acc1.fail_sinks], ..acc1))
+    }
+    Some(fnames) -> {
+      (tags, vars) = classify_fail_names(g, scope, params, fnames, at, [], [])
+      (tags, vars) match {
+        ([], [vname]) -> List.find(acc1.named_fails, |(n, _)| n == vname) match {
+          Some((_, vid)) -> (vid, acc1)
+          None -> {
+            fid = acc1.next_fail
+            (fid, LocalTypeAcc(next_fail: fid + 1, ..acc1))
+          }
+        }
+        _ -> {
+          fid = acc1.next_fail
+          v_ids = List.filter_map(vars, |vn| {
+            List.find(acc1.named_fails, |(n, _)| n == vn) |> Option.map(|(_, vid)| vid)
+          })
+          fsink = FailSinkSpec(
+            fid,
+            tags,
+            v_ids,
+            [],
+            False,
+            scope.module,
+            at,
+            "function raises an error outside its `fails` clause",
+          )
+          seeds1 = List.fold(tags, from: acc1.fail_seeds, f: |sd, tg| {
+            [FailSeed(fid, tg, scope.module, at), ..sd]
+          })
+          (
+            fid,
+            LocalTypeAcc(
+              next_fail: fid + 1,
+              fail_sinks: [fsink, ..acc1.fail_sinks],
+              fail_seeds: seeds1,
+              ..acc1
+            ),
+          )
+        }
       }
     }
   }
@@ -1609,6 +1656,20 @@ fn declare_one_impl(g: Globals, scope: Scope, imp: ImplDeclData) -> Globals
     )
   }
   ty = find_type(g, scope, imp.target_type, imp.at)
+  check_impl_head(g, scope, imp, ty)
+  check_impl_owner(scope, imp, ty, tr)
+  # E3305: no duplicate impl, and no collision with `derive` or built-in Map Eq/Show.
+  key = impl_key(ty.name, tr.name)
+  check_impl_clashes(g, imp, ty, tr, key)
+  tps = resolve_type_params(g, scope, imp.type_params, imp.at)
+  method_map = List.fold(tr.methods, from: Table.empty(), f: |m, tm| {
+    Table.insert(m, tm.name, impl_fn_name(ty.name, tr.name, tm.name))
+  })
+  info = ImplInfo(tr.name, ty.name, scope.module, tps, method_map, imp.at)
+  Globals(impls: Table.insert(g.impls, key, info), ..g)
+}
+
+fn check_impl_head(g: Globals, scope: Scope, imp: ImplDeclData, ty: TypeInfo) -> () fails CompileError {
   # E3303: head must match type's arity, with distinct type parameter names that do not name
   # existing types in scope.
   if List.length(imp.type_params) != List.length(ty.params) {
@@ -1617,7 +1678,7 @@ fn declare_one_impl(g: Globals, scope: Scope, imp: ImplDeclData) -> Globals
       "`#{written(imp.target_type)}` takes #{List.length(ty.params)} type parameters",
     )
   }
-  _ = loop check_head(rest: imp.type_params, seen: []) {
+  loop check_head(rest: imp.type_params, seen: []) {
     rest match {
       [] -> ()
       [tp, ..more] -> {
@@ -1635,6 +1696,9 @@ fn declare_one_impl(g: Globals, scope: Scope, imp: ImplDeclData) -> Globals
       }
     }
   }
+}
+
+fn check_impl_owner(scope: Scope, imp: ImplDeclData, ty: TypeInfo, tr: TraitInfo) -> () fails CompileError {
   # E3306: orphan rule — either the type or the trait must be defined in this module
   # (core modules count as one).
   owns_type = ty.module == scope.module || (is_core(scope.module) && is_core(ty.module))
@@ -1645,8 +1709,9 @@ fn declare_one_impl(g: Globals, scope: Scope, imp: ImplDeclData) -> Globals
       "orphan `impl`: neither `#{last_segment(ty.name)}` nor `#{last_segment(tr.name)}` is defined in this module",
     )
   }
-  # E3305: no duplicate impl, and no collision with `derive` or built-in Map Eq/Show.
-  key = impl_key(ty.name, tr.name)
+}
+
+fn check_impl_clashes(g: Globals, imp: ImplDeclData, ty: TypeInfo, tr: TraitInfo, key: String) -> () fails Clash {
   if Table.contains(g.impls, key) {
     fail Clash(
       imp.at,
@@ -1667,12 +1732,6 @@ fn declare_one_impl(g: Globals, scope: Scope, imp: ImplDeclData) -> Globals
       "`Map` already implements `#{short_tr}`",
     )
   }
-  tps = resolve_type_params(g, scope, imp.type_params, imp.at)
-  method_map = List.fold(tr.methods, from: Table.empty(), f: |m, tm| {
-    Table.insert(m, tm.name, impl_fn_name(ty.name, tr.name, tm.name))
-  })
-  info = ImplInfo(tr.name, ty.name, scope.module, tps, method_map, imp.at)
-  Globals(impls: Table.insert(g.impls, key, info), ..g)
 }
 
 fn declare_constructors(
@@ -1986,73 +2045,7 @@ fn type_of_local_sig(
         hidden_io_rev: hidden_io1,
         ..acc
       )
-      (fl_id, acc2) = fails_clause match {
-        None -> {
-          fid = acc1.next_fail
-          hf1 = if positive { [fid, ..acc1.hidden_fail_rev] } else { acc1.hidden_fail_rev }
-          (fid, LocalFnSigAcc(next_fail: fid + 1, hidden_fail_rev: hf1, ..acc1))
-        }
-        Some([]) -> {
-          fid = acc1.next_fail
-          fsink = FailSinkSpec(
-            fid,
-            [],
-            [],
-            [],
-            False,
-            ctx.scope.module,
-            ctx.at,
-            "functions with `fails {}` cannot fail",
-          )
-          (fid, LocalFnSigAcc(next_fail: fid + 1, fail_sinks: [fsink, ..acc1.fail_sinks], ..acc1))
-        }
-        Some(fnames) -> {
-          (tags, vars) = classify_fail_names(ctx.g, ctx.scope, ctx.params, fnames, ctx.at, [], [])
-          (tags, vars) match {
-            ([], [vname]) -> List.find(acc1.outer_named_fails, |(n, _)| n == vname) match {
-              Some((_, vid)) -> (vid, acc1)
-              None -> {
-                fid = acc1.next_fail
-                (fid, LocalFnSigAcc(next_fail: fid + 1, ..acc1))
-              }
-            }
-            _ -> {
-              fid = acc1.next_fail
-              v_ids = List.filter_map(vars, |vn| {
-                List.find(acc1.outer_named_fails, |(n, _)| n == vn) |> Option.map(|(_, vid)| vid)
-              })
-              fsink = FailSinkSpec(
-                fid,
-                tags,
-                v_ids,
-                [],
-                False,
-                ctx.scope.module,
-                ctx.at,
-                "function raises an error outside its `fails` clause",
-              )
-              seeds1 = List.fold(tags, from: acc1.fail_seeds, f: |sd, tg| {
-                [FailSeed(fid, tg, ctx.scope.module, ctx.at), ..sd]
-              })
-              links1 = if List.is_empty(v_ids) {
-                acc1.param_links_rev
-              } else {
-                [(fid, v_ids, tags), ..acc1.param_links_rev]
-              }
-              (
-                fid,
-                LocalFnSigAcc(
-                  next_fail: fid + 1,
-                  fail_sinks: [fsink, ..acc1.fail_sinks],
-                  fail_seeds: seeds1,
-                  param_links_rev: links1,
-                  ..acc1
-                ),
-              )
-            }
-          }
-        }
-      }
+      (fl_id, acc2) = local_sig_failure(ctx, positive, fails_clause, acc1)
       (from, acc3) = types_of_local_sig(ctx, ps, !positive, acc2, [])
       (ret, acc4) = type_of_local_sig(ctx, r, positive, acc3)
       (Fun(from, ret, io_id, fl_id), acc4)
@@ -2075,6 +2068,81 @@ fn type_of_local_sig(
         }
         (ts, acc1) = types_of_local_sig(ctx, args, positive, acc, [])
         (Con(t.name, ts), acc1)
+      }
+    }
+  }
+}
+
+fn local_sig_failure(
+  ctx: LocalSigCtx,
+  positive: Bool,
+  fails_clause: Option[List[Name]],
+  acc1: LocalFnSigAcc,
+) -> (Int, LocalFnSigAcc) fails CompileError {
+  fails_clause match {
+    None -> {
+      fid = acc1.next_fail
+      hf1 = if positive { [fid, ..acc1.hidden_fail_rev] } else { acc1.hidden_fail_rev }
+      (fid, LocalFnSigAcc(next_fail: fid + 1, hidden_fail_rev: hf1, ..acc1))
+    }
+    Some([]) -> {
+      fid = acc1.next_fail
+      fsink = FailSinkSpec(
+        fid,
+        [],
+        [],
+        [],
+        False,
+        ctx.scope.module,
+        ctx.at,
+        "functions with `fails {}` cannot fail",
+      )
+      (fid, LocalFnSigAcc(next_fail: fid + 1, fail_sinks: [fsink, ..acc1.fail_sinks], ..acc1))
+    }
+    Some(fnames) -> {
+      (tags, vars) = classify_fail_names(ctx.g, ctx.scope, ctx.params, fnames, ctx.at, [], [])
+      (tags, vars) match {
+        ([], [vname]) -> List.find(acc1.outer_named_fails, |(n, _)| n == vname) match {
+          Some((_, vid)) -> (vid, acc1)
+          None -> {
+            fid = acc1.next_fail
+            (fid, LocalFnSigAcc(next_fail: fid + 1, ..acc1))
+          }
+        }
+        _ -> {
+          fid = acc1.next_fail
+          v_ids = List.filter_map(vars, |vn| {
+            List.find(acc1.outer_named_fails, |(n, _)| n == vn) |> Option.map(|(_, vid)| vid)
+          })
+          fsink = FailSinkSpec(
+            fid,
+            tags,
+            v_ids,
+            [],
+            False,
+            ctx.scope.module,
+            ctx.at,
+            "function raises an error outside its `fails` clause",
+          )
+          seeds1 = List.fold(tags, from: acc1.fail_seeds, f: |sd, tg| {
+            [FailSeed(fid, tg, ctx.scope.module, ctx.at), ..sd]
+          })
+          links1 = if List.is_empty(v_ids) {
+            acc1.param_links_rev
+          } else {
+            [(fid, v_ids, tags), ..acc1.param_links_rev]
+          }
+          (
+            fid,
+            LocalFnSigAcc(
+              next_fail: fid + 1,
+              fail_sinks: [fsink, ..acc1.fail_sinks],
+              fail_seeds: seeds1,
+              param_links_rev: links1,
+              ..acc1
+            ),
+          )
+        }
       }
     }
   }

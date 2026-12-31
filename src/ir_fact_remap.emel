@@ -161,10 +161,7 @@ fn proved_scan(facts: FactTable, id: Int, target: Target, c: IrFacts.ScanClaim) 
 fn proved(e: Entry, facts: FactTable, target: Target) -> Bool {
   id = e.new_site.id
   (e.at_op.op_kind, e.payload, e.at_op.actual_operands) match {
-    (op, Dense(k, c), [a, b]) -> k == c.kind
-      && op == IrFacts.dense_op(k) && id == c.new && e.old_site.id == c.old && c.target == target
-      && identity(e.at_op.owner) == (c.is_const, c.owner) && IrFacts.dense_args(c) == Some([a, b])
-      && IrFacts.dense_verdict(facts, c) == Proved
+    (op, Dense(k, c), [a, b]) -> proved_dense(e, facts, target, op, k, c, a, b)
     (IrFastPath.BulkFill, Fill(r), [Num(n)]) -> r.allocation_identity == id
       && r.element_count == n && r.target == target && IrFacts.fill_verdict(facts, id, r) == Proved
     (IrFastPath.BulkCopy, Copy(p, r), [_, lo, hi]) -> p.logical_alloc_origin == id
@@ -172,10 +169,24 @@ fn proved(e: Entry, facts: FactTable, target: Target) -> Bool {
       && IrFacts.copy_verdict(facts, id, p, r) == Proved
     (kind, Concat(p, r), args) -> proved_join(kind, id, p, r, args, facts, target)
     (IrFastPath.BulkScan, Scan(c), [_, _]) -> proved_scan(facts, id, target, c)
-    (IrFastPath.BulkByteCompare, Same(c), [_, _]) -> c.site == id && c.target == target
-      && IrFacts.compare_verdict(facts, id, c) == Proved
+    (IrFastPath.BulkByteCompare, Same(c), [_, _]) -> proved_same(facts, id, target, c)
     _ -> False
   }
+}
+
+fn proved_same(facts: FactTable, id: Int, target: Target, c: CompareClaim) -> Bool {
+  c.site == id && c.target == target && IrFacts.compare_verdict(facts, id, c) == Proved
+}
+
+fn proved_dense(
+  e: Entry, facts: FactTable, target: Target, op: FastPathOpKind,
+  k: IrFacts.DenseKind, c: IrFacts.DenseClaim, a: Core, b: Core,
+) -> Bool {
+  id = e.new_site.id
+  (k == c.kind
+    && op == IrFacts.dense_op(k) && id == c.new && e.old_site.id == c.old && c.target == target
+    && identity(e.at_op.owner) == (c.is_const, c.owner) && IrFacts.dense_args(c) == Some([a, b])
+    && IrFacts.dense_verdict(facts, c) == Proved)
 }
 
 pub type Origin(op_kind: FastPathOpKind, owner: Owner, occurrence_ord: Int, old_site: Site)
@@ -363,8 +374,12 @@ fn verify_with(m: Remap, before: Int, generation: Int, snapshot: List[Origin], w
     && n == List.length(Table.keys(m.by_position)) && n == List.length(Table.keys(m.by_site))
     && origins_agree(m, n) && IrFastPath.are_distinct(List.map(ops, position))
     && List.all(List.zip(ops, expected), |(o, old)| intact(m, program, o) && matches(m, o, old, facts, target, owner_of, has_owner_dep))
-    && IrFacts.empty_table_problems(facts) == [] && IrFacts.post_repr_problems(facts) == []
-    && IrFacts.consumed_plan_problems(facts, target) == [] && IrFacts.count_problems(program, facts) == []
+    && valid_remapped_facts(program, facts, target)
+}
+
+fn valid_remapped_facts(program: Program, facts: FactTable, target: Target) -> Bool {
+  IrFacts.empty_table_problems(facts) == [] && IrFacts.post_repr_problems(facts) == []
+  && IrFacts.consumed_plan_problems(facts, target) == [] && IrFacts.count_problems(program, facts) == []
 }
 
 fn native() -> Target {

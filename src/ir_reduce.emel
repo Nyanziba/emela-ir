@@ -1384,6 +1384,10 @@ fn in_range(known: List[Fact], op: String, n: Int) -> Option[Bool] {
       _ -> acc
     }
   })
+  compare_bounds(op, n, low, high)
+}
+
+fn compare_bounds(op: String, n: Int, low: Int, high: Int) -> Option[Bool] {
   op match {
     "<"  -> either(high < n, low >= n)
     "<=" -> either(high <= n, low > n)
@@ -1616,28 +1620,33 @@ fn given_values(
 ## True if the body of the function goes in the place of a call with `args`.
 fn takes_place(cx: Context, b: Build, is_only: Bool, info: Info, args: List[Core]) -> Bool {
   size = info.size
-  limits = cx.limits
   if !info.can_move || size > b.room || info.survey.has_more && !cx.takes_loops {
     False
   } else if b.is_cold {
     size <= 4
   } else {
-    wishes = List.zip(info.wishes, args)
-    opens = |(w, v)| w == ToOpen && is_object(b.facts, v)
-    runs = |(w, v)| w == ToCall && is_code(b.facts, v)
-    is_rare = cx.is_numeric || size * info.places <= limits.total
-    small = (if info.is_leaf && cx.is_numeric { limits.leaf } else { limits.small })
-      + List.length(args)
-    most = if is_only { Int.max(limits.only, small) } else { small }
-    most = if List.any(wishes, runs) {
-      Int.max(most, limits.called)
-    } else if is_rare && List.any(wishes, opens) {
-      Int.max(most, limits.opened)
-    } else {
-      most
-    }
-    size <= most
+    fits_inline_budget(cx, b, is_only, info, args)
   }
+}
+
+fn fits_inline_budget(cx: Context, b: Build, is_only: Bool, info: Info, args: List[Core]) -> Bool {
+  size = info.size
+  limits = cx.limits
+  wishes = List.zip(info.wishes, args)
+  opens = |(w, v)| w == ToOpen && is_object(b.facts, v)
+  runs = |(w, v)| w == ToCall && is_code(b.facts, v)
+  is_rare = cx.is_numeric || size * info.places <= limits.total
+  small = (if info.is_leaf && cx.is_numeric { limits.leaf } else { limits.small })
+    + List.length(args)
+  most = if is_only { Int.max(limits.only, small) } else { small }
+  most = if List.any(wishes, runs) {
+    Int.max(most, limits.called)
+  } else if is_rare && List.any(wishes, opens) {
+    Int.max(most, limits.opened)
+  } else {
+    most
+  }
+  size <= most
 }
 
 fn is_object(facts: Facts, v: Core) -> Bool {
@@ -2173,19 +2182,7 @@ fn look(facts: Facts, v: Core, p: Pat, acc: Found) -> Option[Found] {
   p match {
     Any      -> Some(acc)
     Bound(n) -> Some(Found(values: Table.set(acc.values, n, v), ..acc))
-    Tagged(shape, parts) -> known_value(facts, v) match {
-      Some(Object(s, fields)) -> {
-        if s.tag == shape.tag { look_at_all(facts, fields, parts, acc) } else { None }
-      }
-      Some(Same(Num(tag))) -> if shape.arity == 0 && tag == shape.tag { Some(acc) } else { None }
-      Some(Same(Make(s, []))) -> if shape.arity == 0 && s.tag == shape.tag {
-        Some(acc)
-      } else {
-        None
-      }
-      Some(Neither(tags)) where List.any(tags, |t| t == shape.tag) -> None
-      _                    -> Some(Found(tests: [(v, p), ..acc.tests], ..acc))
-    }
+    Tagged(shape, parts) -> look_tagged(facts, v, p, acc, shape, parts)
     _ -> known_value(facts, v) match {
       Some(Same(c)) -> is_constant(c, p) match {
         Some(True)  -> Some(acc)
@@ -2194,6 +2191,22 @@ fn look(facts: Facts, v: Core, p: Pat, acc: Found) -> Option[Found] {
       }
       _ -> Some(Found(tests: [(v, p), ..acc.tests], ..acc))
     }
+  }
+}
+
+fn look_tagged(facts: Facts, v: Core, p: Pat, acc: Found, shape: Shape, parts: List[Pat]) -> Option[Found] {
+  known_value(facts, v) match {
+    Some(Object(s, fields)) -> {
+      if s.tag == shape.tag { look_at_all(facts, fields, parts, acc) } else { None }
+    }
+    Some(Same(Num(tag))) -> if shape.arity == 0 && tag == shape.tag { Some(acc) } else { None }
+    Some(Same(Make(s, []))) -> if shape.arity == 0 && s.tag == shape.tag {
+      Some(acc)
+    } else {
+      None
+    }
+    Some(Neither(tags)) where List.any(tags, |t| t == shape.tag) -> None
+    _                    -> Some(Found(tests: [(v, p), ..acc.tests], ..acc))
   }
 }
 

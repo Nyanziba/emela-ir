@@ -213,25 +213,31 @@ fn is_safe(name: String, args: List[Core], facts: Facts, target: Target) -> Bool
     [_, _, Num(site)] where name == "$ir.array_same" || name == "$ir.array_scan" -> site >= 0
     [Num(n), Num(site)] where name == "$ir.array_zero" -> site >= 0 && IrBuffer.fits_zero_fill(target, n)
     [_]            -> name == "$ir.array_copy"
-    [_, Num(n)] -> name match {
-      "$ir.array_fill"           -> True
-      "$ir.div_unchecked"        -> n != 0 && n != -1
-      "$ir.rem_unchecked"        -> n != 0 && n != -1
-      "$ir.shl_in_range"         -> n >= 0 && n < 32
-      "$ir.shr_arith_in_range"   -> n >= 0 && n < 32
-      "$ir.shr_logical_in_range" -> n >= 0 && n < 32
-      "$ir.ushl_in_range"        -> n >= 0 && n < 32
-      "$ir.ushr_in_range"        -> n >= 0 && n < 32
-      _                          -> False
-    }
+    [_, Num(n)] -> safe_int_operand(name, n)
     [_, NumU32(n)] -> n != 0 && (name == "$ir.udiv_unchecked" || name == "$ir.urem_unchecked")
     [_, _]         -> name == "$ir.array_fill"
-    [Local(array), index, _] -> {
-      name == "$ir.array_put"
-        && List.any(facts.hidden, |n| n == array)
-        && has_element([Local(array), index], facts)
-    }
+    [Local(array), index, _] -> safe_array_put(name, array, index, facts)
     _              -> name == "$ir.array_slice" && is_slice_safe(args, facts)
+  }
+}
+
+fn safe_array_put(name: String, array: Int, index: Core, facts: Facts) -> Bool {
+  (name == "$ir.array_put"
+    && List.any(facts.hidden, |n| n == array)
+    && has_element([Local(array), index], facts))
+}
+
+fn safe_int_operand(name: String, n: Int) -> Bool {
+  name match {
+    "$ir.array_fill"           -> True
+    "$ir.div_unchecked"        -> n != 0 && n != -1
+    "$ir.rem_unchecked"        -> n != 0 && n != -1
+    "$ir.shl_in_range"         -> n >= 0 && n < 32
+    "$ir.shr_arith_in_range"   -> n >= 0 && n < 32
+    "$ir.shr_logical_in_range" -> n >= 0 && n < 32
+    "$ir.ushl_in_range"        -> n >= 0 && n < 32
+    "$ir.ushr_in_range"        -> n >= 0 && n < 32
+    _                          -> False
   }
 }
 
