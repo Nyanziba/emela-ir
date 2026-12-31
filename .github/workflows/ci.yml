@@ -1,0 +1,36 @@
+name: IR checks
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, macos-latest]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Compare asm and JS tests
+        run: |
+          mkdir -p build
+          bin/test asm > build/asm.log || { cat build/asm.log; exit 1; }
+          bin/test js > build/js.log || { cat build/js.log; exit 1; }
+          grep -F 'Main.balanced_fuses_the_calls_into_one_loop ... ok' build/asm.log
+          diff -u build/asm.log build/js.log
+          wc -l build/asm.log
+      - name: Run example with Pome default target
+        run: |
+          node seed/emelac.mjs build . --lib ./lib -o build/emela-ir
+          build/emela-ir dev
+          build/emela-ir balanced
+          if build/emela-ir invalid-profile; then exit 1; fi

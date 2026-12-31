@@ -1,0 +1,29 @@
+#!/bin/sh
+# Use the same library snapshot for the bundled seed and a local bootstrap.
+set -eu
+unset CDPATH
+root=$(cd "$(dirname "$0")/.." && pwd)
+target=${1:-asm}
+if [ "$#" -gt 1 ]; then target=invalid; fi
+case $target in
+  asm)  suffix='' ;;
+  js)   suffix=.mjs ;;
+  wasm) suffix=.wasm ;;
+  *) echo "usage: bin/test [asm|js|wasm]" >&2; exit 2 ;;
+esac
+
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/emela-ir-test.XXXXXXXX")
+trap 'rm -r "$tmp"' EXIT
+trap 'exit 1' HUP INT TERM
+runner=$tmp/tests$suffix
+set -- test "$root" --lib "$root/lib" --target "$target" --opt-profile dev -o "$runner"
+if [ -n "${EMELAC:-}" ]; then
+  "$EMELAC" "$@"
+else
+  node "$root/seed/emelac.mjs" "$@"
+fi
+case $target in
+  asm)  "$runner" ;;
+  js)   node "$runner" ;;
+  wasm) wasmtime "$runner" ;;
+esac

@@ -1,0 +1,163 @@
+#!/bin/sh
+# Exercise the IR in an actual compiler without editing the selfhost checkout.
+set -eu
+unset CDPATH
+
+usage() {
+  echo "usage: bin/integration [--target asm|js] [PATH_TO_EMELA_SELFHOST]"
+}
+
+root=$(cd "$(dirname "$0")/.." && pwd)
+target=asm
+case ${1-} in
+  --help|-h) usage; exit 0 ;;
+  --target)
+    case ${2-} in asm|js) target=$2; shift 2 ;; *) usage >&2; exit 2 ;; esac ;;
+esac
+if [ "$#" -gt 1 ]; then usage >&2; exit 2; fi
+host=${1:-${EMELA_SELFHOST:-"$root/../emela-selfhost"}}
+if [ ! -f "$host/src/main.emel" ] || [ ! -f "$host/Pome.toml" ]; then
+  echo "Missing selfhost compiler sources at $host. Set EMELA_SELFHOST or pass the checkout path." >&2
+  exit 2
+fi
+
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/emela-ir.XXXXXXXX")
+trap 'rm -r "$tmp"' EXIT
+trap 'exit 1' HUP INT TERM
+mkdir "$tmp/src"
+cp "$host/Pome.toml" "$tmp/"
+cp "$host"/src/*.emel "$tmp/src/"
+# Keep the host's entry point and the Scope/Target names used by its
+# checker and ELF writer. The IR only uses their common interface.
+for module in "$root"/src/*.emel; do
+  case ${module##*/} in
+    main.emel|scope.emel|target.emel) continue ;;
+  esac
+  cp "$module" "$tmp/src/"
+done
+
+# Match exactly one current pipeline and its backend handoff. A different
+# compiler revision needs a deliberate port rather than an untested splice.
+if ! awk '
+  NR == FNR { original[++n] = $0; next }
+  $0 == "import IrFusion" { print "import IrPipeline"; imports++ }
+  $0 == original[1] {
+    for (i = 2; i <= n; i++) {
+      if ((getline) != 1 || $0 != original[i]) exit 1
+    }
+    print "  result = IrPipeline.run(source, policy, target, entry_name, Option.is_some(cli.opt_remarks)) escape {"
+    print "    VerifyError(message:) -> fail Failure(\"error: this is a defect of the compiler: #{message}\")"
+    print "  }"
+    print "  remarks = result.remarks"
+    print "  returns_code = !is_test && main_returns_code(globals)"
+    print "  program = result.program"
+    for (i = 1; i <= n; i++) {
+      if (original[i] == "  program = target match {") backend = 1
+      if (backend) print original[i]
+    }
+    replacements++
+    next
+  }
+  { print }
+  END { if (imports != 1 || replacements != 1) exit 1 }
+' - "$host/src/main.emel" > "$tmp/src/main.emel" <<'EMELA'
+  fused = IrFusion.fuse(source, policy.optimize, target)
+  optimized = IrOpt.optimize(fused.program, policy)
+  program = optimized.program
+  meta = IrMeta.both(fused.meta, optimized.meta)
+  () = IrVerify.verify(source, program, meta) escape {
+    VerifyError(message:) -> fail Failure("error: this is a defect of the compiler: #{message}")
+  }
+  remarks = if Option.is_some(cli.opt_remarks) {
+    List.append(IrMeta.plan_remarks(meta), IrHints.hints(source))
+  } else {
+    []
+  }
+  returns_code = !is_test && main_returns_code(globals)
+  program = IrInline.inline(program, policy, target, entry_name)
+  # [api.std.array] requires this lowering on native and WASM, even in Dev. JS may copy, and is faster
+  # without that. Nobody can see the difference.
+  program = IrShare.mark(program, entry_name)
+  program = target match {
+    Js   -> program
+    Wasm -> program
+    _    -> WideCalls.pack(program)
+  }
+  file = file_of(target, program, entry_name, returns_code) escape {
+EMELA
+then
+  echo "Unexpected IR pipeline in $host/src/main.emel. Review the integration adapter." >&2
+  exit 1
+fi
+
+seed="$root/seed/emelac.mjs"
+node "$seed" build "$tmp" --lib "$root/lib" --target asm --opt-profile dev -o "$tmp/emelac"
+suffix=''
+if [ "$target" = js ]; then suffix=.mjs; fi
+
+run_program() {
+  output=$1
+  if [ "$target" = js ]; then set -- node "$output$suffix"; else set -- "$output"; fi
+  if command -v timeout >/dev/null 2>&1; then set -- timeout 30 "$@"; fi
+  status=0
+  "$@" </dev/null >"$output.out" 2>"$output.err" || status=$?
+  if [ "$status" != "$expected" ]; then
+    echo "$name (${output##*/}) exited with $status, expected $expected" >&2
+    head -n 10 "$output.err" >&2
+    exit 1
+  fi
+}
+
+check_program() {
+  name=${1##*/}
+  dir=$tmp/$name
+  mkdir "$dir"
+  expected=0
+  if [ "$name" = ir_fusion_defect.emel ]; then expected=101; fi
+  set -- build "$1" --lib "$root/lib" --target "$target"
+  node "$seed" "$@" --opt-profile dev -o "$dir/reference$suffix"
+  run_program "$dir/reference"
+  if [ "$expected" = 101 ]; then
+    grep -qx 'defect: division by zero' "$dir/reference.err" || {
+      echo "Unexpected defect in $name" >&2
+      head -n 10 "$dir/reference.err" >&2
+      exit 1
+    }
+  fi
+  for profile in dev balanced; do
+    "$tmp/emelac" "$@" --opt-profile "$profile" --opt-remarks "$dir/$profile.jsonl" -o "$dir/$profile$suffix"
+    run_program "$dir/$profile"
+    for stream in out err; do
+      diff -u "$dir/reference.$stream" "$dir/$profile.$stream"
+    done
+  done
+  if [ "$name" = ir_opt_arrays.emel ]; then
+    node -e '
+      const jsonl = require("node:fs").readFileSync(0, "utf8")
+      const rows = jsonl.trim().split("\n").map(line => JSON.parse(line))
+      if (!rows.some(r => r.kind === "FastPathDowngraded" && r.reason_code === "callback_elsewhere")) {
+        throw new Error("missing callback downgrade in balanced optimization remarks")
+      }
+    ' <"$dir/balanced.jsonl"
+  fi
+  echo "ok $target $name"
+}
+
+# Batches keep different compiles isolated and bound the number of processes.
+drain() {
+  failed=0
+  for pid in $pids; do wait "$pid" || failed=1; done
+  if [ "$failed" != 0 ]; then exit 1; fi
+  pids=''
+}
+pids=''
+count=0
+for file in "$root"/tests/programs/*.emel; do
+  test -f "$file" || { echo "No IR programs found" >&2; exit 1; }
+  check_program "$file" &
+  pids="$pids $!"
+  count=$((count + 1))
+  if [ $((count % 4)) = 0 ]; then drain; fi
+done
+drain
+echo "$count $target programs matched the seed in both dev and balanced"

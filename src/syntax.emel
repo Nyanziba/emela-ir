@@ -1,0 +1,189 @@
+# The syntax tree. Every `at` is a byte offset in the module.
+
+## `module` is what is written on the left of `.`, or "".
+pub type Name(module: String, name: String)
+
+pub enum TypeExpr {
+  Named(name: Name, args: List[TypeExpr], at: Int)
+  ## `()` is the tuple without elements.
+  TupleOf(List[TypeExpr])
+  ## `uses_clause`: `None` = omitted, `Some(Uses([], _))` = `uses {}`.
+  ## `fails_clause`: `None` = omitted (hidden/inferred/empty by position),
+  ## `Some([])` = explicit `fails {}`, `Some(ns)` = explicit `fails E1 | E2`.
+  Arrow(List[TypeExpr], TypeExpr, Option[Uses], Option[List[Name]])
+}
+
+## The effects of a function type, and where they are written.
+pub type Uses(effects: List[Name], at: Int)
+
+pub type Expr(node: Node, at: Int)
+
+pub enum Node {
+  IntLit(raw: String, neg: Bool)
+  FloatLit(raw: String)
+  TextLit(String)
+  ## The parts of a string with interpolation, joined in order. The literal parts are `TextLit`.
+  Interpolate(List[Expr])
+  ## A function, a const or a variable.
+  Variable(Name)
+  Constructor(Name)
+  Call(callee: Expr, args: List[Arg])
+  ## `Name(args, ..base)`.
+  Update(constructor: Name, args: List[Arg], base: Expr)
+  Method(receiver: Expr, name: String, args: List[Arg])
+  Field(Expr, String)
+  Binary(String, Expr, Expr)
+  Negate(Expr)
+  Not(Expr)
+  If(Expr, Expr, Option[Expr])
+  Match(Expr, List[Arm])
+  Escape(Expr, List[Arm])
+  Fail(Expr)
+  Assert(Expr)
+  Block(List[Statement])
+  Lambda(List[(Pattern, Option[TypeExpr])], Expr)
+  Loop(String, List[Arg], Expr)
+  Tuple(List[Expr])
+  ListOf(List[Expr], Option[Expr])
+  ## `with A, B { .. }`.
+  With(List[Name], Expr)
+}
+
+## `label` is "" for a positional argument.
+pub type Arg(label: String, value: Expr)
+
+pub type Arm(pattern: Pattern, guard: Option[Expr], body: Expr)
+
+pub enum Statement {
+  Bind(Pattern, Option[TypeExpr], Expr)
+  Do(Expr)
+  LocalFn(Function)
+  ## `name <- Effect`.
+  Alias(name: String, effect_name: Name, at: Int)
+}
+
+pub enum Pattern {
+  Wildcard
+  Binder(name: String, at: Int)
+  IntPattern(raw: String, neg: Bool)
+  TextPattern(String)
+  ConstPattern(name: Name, at: Int)
+  ## `open` is whether `..` ends the arguments. A label is "" for a positional argument.
+  ConstructorPattern(name: Name, args: List[(String, Pattern)], open: Bool, at: Int)
+  TuplePattern(List[Pattern])
+  ListPattern(List[Pattern], Option[Pattern])
+}
+
+pub type TypeParam(name: String, bounds: List[Name])
+
+pub type Param(name: String, ty: TypeExpr)
+
+pub type FieldSpec(name: String, ty: TypeExpr, key: Option[String])
+
+pub type ExternalAttr(target: String, args: List[String])
+
+pub type Function(
+  name: String,
+  type_params: List[TypeParam],
+  params: List[Param],
+  returns: Option[TypeExpr],
+  fails: List[Name],
+  uses: List[Name],
+  externals: List[ExternalAttr],
+  ## `None` for an `@intrinsic` or `@external` function.
+  body: Option[Expr],
+  is_pub: Bool,
+  is_test: Bool,
+  is_pure: Bool,
+  has_uses: Bool,
+  at: Int,
+)
+
+pub type Variant(name: String, fields: List[FieldSpec], tag: Option[String])
+
+pub enum Kind {
+  EnumKind
+  RecordKind
+  ErrorKind
+}
+  derive Eq
+
+pub type Data(
+  name: String,
+  kind: Kind,
+  type_params: List[TypeParam],
+  variants: List[Variant],
+  derives: List[String],
+  is_pub: Bool,
+  is_opaque: Bool,
+  at: Int,
+)
+
+pub type Constant(name: String, ty: Option[TypeExpr], value: Expr, is_pub: Bool, at: Int)
+
+pub type TraitMethod(
+  name: String,
+  type_params: List[TypeParam],
+  takes_self: Bool,
+  params: List[Param],
+  returns: Option[TypeExpr],
+  fails: List[Name],
+  uses: List[Name],
+  body: Option[Expr],
+  at: Int,
+)
+
+pub type TraitDeclData(
+  name: String,
+  supers: List[Name],
+  methods: List[TraitMethod],
+  is_pub: Bool,
+  at: Int,
+)
+
+pub enum ImplMethodKind {
+  ImplBody(takes_self: Bool, params: List[(Pattern, Option[TypeExpr])], body: Expr)
+  ImplBy(target: Expr)
+}
+
+pub type ImplMethod(
+  name: String,
+  kind: ImplMethodKind,
+  at: Int,
+)
+
+pub type ImplDeclData(
+  target_type: Name,
+  type_params: List[TypeParam],
+  trait_name: Name,
+  methods: List[ImplMethod],
+  at: Int,
+)
+
+## `import module.{items}`. `name` is what the module is called on the left of a `.`: the last
+## segment of the path in the source. `module` becomes the name in the whole program.
+pub type Import(module: String, items: List[String], at: Int, name: String)
+
+pub enum Decl {
+  FunctionDecl(Function)
+  DataDecl(Data)
+  ConstantDecl(Constant)
+  TraitDecl(TraitDeclData)
+  ImplDecl(ImplDeclData)
+}
+
+pub type Module(name: String, imports: List[Import], decls: List[Decl])
+
+## What a declaration gives to its module: names of types, traits, functions and consts, names of
+## constructors, or an impl for a type (the first name) of a trait (the second).
+pub type Given(names: List[String], constructors: List[String], impl_of: Option[(Name, Name)])
+
+pub fn given(decl: Decl) -> Given {
+  decl match {
+    FunctionDecl(f) -> Given([f.name], [], None)
+    ConstantDecl(c) -> Given([c.name], [], None)
+    TraitDecl(t)    -> Given([t.name], [], None)
+    DataDecl(d)     -> Given([d.name], List.map(d.variants, |v| v.name), None)
+    ImplDecl(i)     -> Given([], [], Some((i.target_type, i.trait_name)))
+  }
+}

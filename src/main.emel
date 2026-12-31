@@ -1,0 +1,110 @@
+# A host-independent example of the Linux ARM64 IR pipeline.
+import Core
+import Core.{CallFn, Closure, CoreFn, Local, Num, Prim, Program, Repeat}
+import IrContract
+import IrContract.{ListFold, ListRange}
+import IrFacts
+import IrPipeline
+import IrVerify.{VerifyError}
+import OptPolicy
+import OptPolicy.{Balanced, Dev, Preset}
+import Std.Process.{
+  Args, EXIT_FAILURE, EXIT_SUCCESS, ExitCode, Stderr, Stdout, SystemArgs, SystemStderr, SystemStdout,
+}
+import Table
+import Target.{LinuxArm64}
+
+const ENTRY = "Example.sum"
+const USAGE = "emela-ir [balanced|dev|speed|size|low-memory]"
+
+fn example() -> Program {
+  xs = CallFn("List.range", [], [Num(0), Local(0)], False)
+  add = Closure(1, [2, 3], Prim("+", [Local(2), Local(3)]), False)
+  body = CallFn("List.fold", [], [xs, Num(0), add], True)
+  entry = CoreFn(ENTRY, [], [0], body, True, Table.empty())
+  library = List.flat_map([ListRange, ListFold], IrContract.known_bodies)
+  functions = List.fold([entry, ..library], from: Table.empty(), f: |t, f| Table.insert(t, f.name, f))
+  Program(functions, Table.empty())
+}
+
+fn operations(program: Program) -> (Int, Int) {
+  Table.get(program.functions, ENTRY) match {
+    None -> panic("missing example entry")
+    Some(entry) -> Core.fold_all(entry.body, from: (0, 0), f: |(calls, loops), node| {
+      node match {
+        CallFn(name, _, _, _) where String.starts_with(name, "List.") -> (calls + 1, loops)
+        Repeat(_, _, _) -> (calls, loops + 1)
+        _ -> (calls, loops)
+      }
+    })
+  }
+}
+
+type Summary(before: (Int, Int), after: (Int, Int), facts: Int)
+
+fn summarize(preset: Preset) -> Summary fails VerifyError {
+  source = example()
+  policy = OptPolicy.derive(preset, LinuxArm64)
+  result = IrPipeline.run(source, policy, LinuxArm64, ENTRY, False)
+  Summary(operations(source), operations(result.program), IrFacts.live_count(result.facts))
+}
+
+enum Outcome {
+  Reviewed(Summary)
+  Failed(String)
+}
+
+fn main() -> ExitCode {
+  with SystemArgs, SystemStdout, SystemStderr {
+    args <- Args
+    stdout <- Stdout
+    stderr <- Stderr
+    profile = args.list() match {
+      []     -> "balanced"
+      [name] -> name
+      _      -> ""
+    }
+    OptPolicy.parse_preset(profile) match {
+      None where profile == "--help" -> {
+        stdout.print_line(USAGE)
+        EXIT_SUCCESS
+      }
+      None -> {
+        stderr.print_line(USAGE)
+        EXIT_FAILURE
+      }
+      Some(preset) -> {
+        result = Reviewed(summarize(preset)) escape { VerifyError(message:) -> Failed(message) }
+        result match {
+          Failed(message) -> {
+            stderr.print_line(message)
+            EXIT_FAILURE
+          }
+          Reviewed(report) -> {
+            (calls, loops) = report.before
+            (new_calls, new_loops) = report.after
+            stdout.print_line("List.fold(List.range(0, n), from: 0, f: |s, x| s + x)  [linux-arm64, #{profile}]")
+            stdout.print_line("List calls #{calls} -> #{new_calls}, loops #{loops} -> #{new_loops}")
+            stdout.print_line("Verified facts #{report.facts}")
+            EXIT_SUCCESS
+          }
+        }
+      }
+    }
+  }
+}
+
+@test
+fn dev_keeps_the_original_calls() {
+  result = summarize(Dev) escape { VerifyError(message:) -> panic(message) }
+  assert result.before == (2, 0)
+  assert result.after == result.before
+  assert result.facts == 0
+}
+
+@test
+fn balanced_fuses_the_calls_into_one_loop() {
+  result = summarize(Balanced) escape { VerifyError(message:) -> panic(message) }
+  assert result.after == (0, 1)
+  assert result.facts >= 2
+}

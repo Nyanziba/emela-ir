@@ -1,0 +1,247 @@
+# DRAFT 05.6 §2.4, the ValueOnly fact VerifiedStdContract. The same proof is
+# shared by all users of a declaration. Held specializations and their original
+# form one dependency, so adding a new specialization invalidates old proofs.
+import Core.{CoreFn, Num, Program}
+import Holders
+import IrContract
+import IrContract.{BytesAppend, Contract, ListFilter, ListMap, ListRange, StringAppend}
+import IrMeta.{Adopted, FastPathPlan, ProgramMeta}
+import Table.{Table}
+
+pub enum Verdict {
+  Proved
+  Refuted
+  Unknown
+}
+  derive Eq
+
+pub enum Reason {
+  MissingDeclaration
+  ChangedBody
+  DependencyChanged
+}
+  derive Eq
+
+type Dependency(declaration: String, version: Int)
+
+enum Entry {
+  Valid(contract: Contract, dependencies: List[Dependency])
+  # The table key is an immutable standard declaration name. No IR references survive.
+  Invalidated(Reason)
+}
+
+pub opaque type FactTable(
+  entries: Table[String, Entry],
+  versions: Table[String, Int],
+  reverse: Table[String, List[String]],
+  live: Int,
+)
+
+pub fn empty() -> FactTable {
+  FactTable(Table.empty(), Table.empty(), Table.empty(), 0)
+}
+
+pub fn live_count(t: FactTable) -> Int {
+  t.live
+}
+
+pub fn reason(t: FactTable, c: Contract) -> Option[Reason] {
+  Table.get(t.entries, IrContract.declaration(c)) match {
+    Some(Invalidated(why)) -> Some(why)
+    _                      -> None
+  }
+}
+
+fn version(t: FactTable, name: String) -> Int {
+  Table.get(t.versions, name) |> Option.or(0)
+}
+
+fn users(t: FactTable, name: String) -> List[String] {
+  Table.get(t.reverse, name) |> Option.or([])
+}
+
+fn retire(t: FactTable, key: String) -> FactTable {
+  Table.get(t.entries, key) match {
+    Some(Valid(_, deps)) -> {
+      reverse = List.fold(deps, from: t.reverse, f: |r, d| {
+        rest = List.filter(users(t, d.declaration), |k| k != key)
+        Table.insert(r, d.declaration, rest)
+      })
+      entries = Table.insert(t.entries, key, Invalidated(DependencyChanged))
+      FactTable(entries, t.versions, reverse, t.live - 1)
+    }
+    _ -> t
+  }
+}
+
+## Call before replacing, removing, or adding any body in a declaration family.
+pub fn invalidate(t: FactTable, name: String) -> FactTable {
+  key = Holders.original(name)
+  affected = users(t, key)
+  if List.is_empty(affected) {
+    t
+  } else {
+    versions = Table.insert(t.versions, key, version(t, key) + 1)
+    List.fold(affected, from: FactTable(versions:, ..t), f: retire)
+  }
+}
+
+fn required(meta: ProgramMeta) -> Table[String, Contract] {
+  List.fold(List.flatten(Table.values(meta.plans)), from: Table.empty(), f: |taken, p| {
+    if p.state == Adopted {
+      Table.insert(taken, IrContract.declaration(p.contract), p.contract)
+    } else {
+      taken
+    }
+  })
+}
+
+fn prove(
+  source: Program,
+  copies: Table[String, List[String]],
+  c: Contract,
+) -> Verdict {
+  if List.any(IrContract.known_bodies(c), |f| !Table.contains(source.functions, f.name)) {
+    Unknown
+  } else if IrContract.keeps_with(copies, source, c) {
+    Proved
+  } else {
+    Refuted
+  }
+}
+
+fn record(t: FactTable, c: Contract, verdict: Verdict) -> FactTable {
+  key = IrContract.declaration(c)
+  if verdict != Proved {
+    why = if verdict == Unknown { MissingDeclaration } else { ChangedBody }
+    FactTable(entries: Table.insert(t.entries, key, Invalidated(why)), ..t)
+  } else {
+    # Helpers may be shared by several library functions, or occur twice in a contract.
+    names = List.fold(IrContract.known_bodies(c), from: Table.empty(), f: |seen, f| {
+      Table.insert(seen, f.name, True)
+    })
+    deps = List.map(Table.keys(names), |name| Dependency(name, version(t, name)))
+    reverse = List.fold(deps, from: t.reverse, f: |r, d| {
+      Table.insert(r, d.declaration, [key, ..users(t, d.declaration)])
+    })
+    FactTable(Table.insert(t.entries, key, Valid(c, deps)), t.versions, reverse, t.live + 1)
+  }
+}
+
+## Only adopted plans need evidence. A refused optimization requires no proof.
+pub fn harvest(source: Program, meta: ProgramMeta) -> FactTable {
+  taken = required(meta)
+  if Table.is_empty(taken) {
+    empty()
+  } else {
+    copies = Holders.copies_in(source.functions)
+    List.fold(Table.values(taken), from: empty(), f: |t, c| record(t, c, prove(source, copies, c)))
+  }
+}
+
+fn recheck(
+  source: Program,
+  copies: Table[String, List[String]],
+  t: FactTable,
+  c: Contract,
+) -> Verdict {
+  Table.get(t.entries, IrContract.declaration(c)) match {
+    Some(Valid(contract, deps)) -> {
+      if contract != c || List.any(deps, |d| version(t, d.declaration) != d.version) {
+        Unknown
+      } else {
+        # Versions cannot catch a missed invalidation. Re-prove on the current bodies.
+        prove(source, copies, c)
+      }
+    }
+    Some(Invalidated(ChangedBody)) -> Refuted
+    _                              -> Unknown
+  }
+}
+
+pub fn verdict(source: Program, t: FactTable, c: Contract) -> Verdict {
+  recheck(source, Holders.copies_in(source.functions), t, c)
+}
+
+pub fn problems(source: Program, meta: ProgramMeta, t: FactTable) -> List[String] {
+  taken = required(meta)
+  if Table.is_empty(taken) && t.live == 0 {
+    []
+  } else {
+    copies = Holders.copies_in(source.functions)
+    failures = List.filter_map(Table.values(taken), |c| {
+      name = IrContract.declaration(c)
+      recheck(source, copies, t, c) match {
+        Proved  -> None
+        Refuted -> Some("`#{name}` does not do what its calls were changed for")
+        Unknown -> Some("missing or invalidated proof of `#{name}`")
+      }
+    })
+    if List.is_empty(failures) && t.live != List.length(Table.keys(taken)) {
+      ["live standard contract proof without an adopted plan"]
+    } else {
+      failures
+    }
+  }
+}
+
+fn fixture(cs: List[Contract]) -> (Program, ProgramMeta) {
+  fs = List.fold(List.flat_map(cs, IrContract.known_bodies), from: Table.empty(), f: |t, f| {
+    Table.insert(t, f.name, f)
+  })
+  plans = List.map(cs, |c| FastPathPlan(c, Adopted))
+  (Program(fs, Table.empty()), ProgramMeta(Table.insert(Table.empty(), "Main.f", plans)))
+}
+
+@test
+fn shared_helpers_retire_only_their_dependents() {
+  (source, meta) = fixture([ListFilter, ListMap, ListMap, StringAppend])
+  all = harvest(source, meta)
+  assert live_count(all) == 3
+  fewer = invalidate(all, "List.fold")
+  assert live_count(fewer) == 1
+  assert reason(fewer, ListFilter) == Some(DependencyChanged)
+  assert reason(fewer, ListMap) == Some(DependencyChanged)
+  assert verdict(source, fewer, StringAppend) == Proved
+  assert verdict(source, fewer, ListMap) == Unknown
+  assert !List.is_empty(problems(source, meta, fewer))
+  assert List.is_empty(users(fewer, "List.reverse"))
+  assert live_count(invalidate(fewer, "List.fold")) == 1
+  assert live_count(invalidate(fewer, "String.append$held|a")) == 0
+  assert problems(source, meta, all) == []
+}
+
+@test
+fn changed_or_missing_helpers_cannot_justify_a_rewrite() {
+  (source, meta) = fixture([ListRange])
+  all = harvest(source, meta)
+  name = "List.range_onto"
+  bad = CoreFn(name, [], [], Num(0), False, Table.empty())
+  changed = Program(Table.insert(source.functions, name, bad), source.consts)
+  absent = Program(Table.empty(), Table.empty())
+  assert verdict(changed, all, ListRange) == Refuted
+  assert verdict(absent, all, ListRange) == Unknown
+  assert reason(harvest(changed, meta), ListRange) == Some(ChangedBody)
+  assert reason(harvest(absent, meta), ListRange) == Some(MissingDeclaration)
+  assert !List.is_empty(problems(source, meta, empty()))
+  assert !List.is_empty(problems(changed, meta, all))
+  assert !List.is_empty(problems(absent, meta, all))
+  assert verdict(source, all, BytesAppend) == Unknown
+}
+
+@test
+fn a_live_proof_cannot_be_orphaned() {
+  (source, meta) = fixture([BytesAppend])
+  assert !List.is_empty(problems(source, ProgramMeta(Table.empty()), harvest(source, meta)))
+}
+
+@test
+fn even_an_isolated_program_must_recheck_new_specializations() {
+  (source, meta) = fixture([ListRange])
+  all = harvest(source, meta)
+  name = "List.range$held|a"
+  copy = CoreFn(name, [], [], Num(0), False, Table.empty())
+  changed = Program(Table.insert(source.functions, name, copy), source.consts)
+  assert verdict(changed, all, ListRange) == Refuted
+  assert reason(harvest(changed, meta), ListRange) == Some(ChangedBody)
+}

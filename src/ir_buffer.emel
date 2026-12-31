@@ -1,0 +1,200 @@
+# DRAFT 05.6 §2.4, constant ranges of scalar elements at the representation boundary.
+# Allocation and the active guard come from the current program. An unknown size,
+# unproved liveness, or unsupported layout must keep the ordinary checked operation.
+
+import Core.{Con, Core, FloatVal, Num, Num64, NumU32}
+import IrRepr
+import IrRepr.{ModuleReprTable, ReprScalar, TypeLayout}
+import Scope
+import Scope.{FLOAT, INT, TEXT}
+import Table
+import Target.{MacOsArm64, Target, Wasm}
+
+pub enum AccessMode {
+  Read
+  Write
+  ReadWrite
+}
+  derive Eq
+
+pub type PendingBufferRange(
+  logical_alloc_origin: Int,
+  element_count: Int,
+  logical_index: Option[Int],
+  guard_token: Option[Int],
+)
+
+pub type Allocation(
+  origin: Int,
+  identity: Int,
+  live: Bool,
+  capacity: Int,
+  alignment: Int,
+  repr: Int,
+  permissions: AccessMode,
+)
+
+pub type BufferRange(
+  allocation_identity: Int,
+  accessible_capacity: Int,
+  byte_offset: Int,
+  byte_length: Int,
+  element_count: Int,
+  stride: Int,
+  alignment: Int,
+  repr: Int,
+  element_type: String,
+  target: Target,
+  access_mode: AccessMode,
+)
+  derive Eq
+
+## Empty ranges give the backend no address to form, even at the end of a buffer.
+pub enum Access {
+  NoAccess
+  Bytes(allocation: Int, offset: Int, length: Int, mode: AccessMode)
+}
+  derive Eq
+
+pub fn materialize(
+  rt: ModuleReprTable,
+  pending: PendingBufferRange,
+  alloc: Allocation,
+  mode: AccessMode,
+  active_guard: Option[Int],
+) -> Option[BufferRange] {
+  count = Int.max(0, pending.element_count)
+  index = Option.or(pending.logical_index, 0)
+  guarded = pending.guard_token == None || pending.guard_token == active_guard
+  allowed = alloc.permissions == ReadWrite || alloc.permissions == mode
+  IrRepr.layout_by_id(rt, alloc.repr) match {
+    Some(l) where l.kind == ReprScalar && !l.is_external && l.repr_id == alloc.repr -> {
+      # Bound the factors before multiplying. Checking a sum of byte sizes can wrap.
+      if (!alloc.live || alloc.origin != pending.logical_alloc_origin || !guarded || !allowed
+        || alloc.capacity < 0 || index < 0 || l.size <= 0 || l.align <= 0
+        || alloc.alignment <= 0 || alloc.alignment % l.align != 0 || l.size % l.align != 0
+        || index > alloc.capacity / l.size || count > (alloc.capacity - index * l.size) / l.size) {
+        None
+      } else {
+        Some(BufferRange(
+          alloc.identity, alloc.capacity, index * l.size, count * l.size, count,
+          l.size, l.align, alloc.repr, l.type_name, rt.target, mode,
+        ))
+      }
+    }
+    _ -> None
+  }
+}
+
+pub fn access(r: BufferRange) -> Access {
+  if r.byte_length == 0 {
+    NoAccess
+  } else {
+    Bytes(r.allocation_identity, r.byte_offset, r.byte_length, r.access_mode)
+  }
+}
+
+## A verifier must replay the proof against the current allocation and the actual operation.
+pub fn verifies(
+  rt: ModuleReprTable,
+  pending: PendingBufferRange,
+  alloc: Allocation,
+  active_guard: Option[Int],
+  proof: BufferRange,
+  actual: Access,
+) -> Bool {
+  materialize(rt, pending, alloc, proof.access_mode, active_guard) == Some(proof)
+    && access(proof) == actual
+}
+
+## Only the representation and constant checks for BulkFill. A caller must separately
+## verify the range, standard declaration, fresh allocation and fresh result contract.
+pub fn zero_fill_value(rt: ModuleReprTable, r: BufferRange, value: Core) -> Bool {
+  layout_ok = IrRepr.layout_by_id(rt, r.repr) match {
+    Some(l) -> l.kind == ReprScalar && !l.is_external && l.repr_id == r.repr
+      && l.type_name == r.element_type && l.size == r.stride && l.align == r.alignment
+    None -> False
+  }
+  literal_ok = value match {
+    Num(_) -> List.any(["Int.Int", "UInt8.UInt8", "Bool.Bool"], |name| name == r.element_type)
+    NumU32(_) -> r.element_type == "UInt.UInt"
+    Num64(_, _, unsigned) -> r.element_type == (if unsigned { "UInt64.UInt64" } else { "Int64.Int64" })
+    FloatVal(_, _) -> r.element_type == "Float.Float"
+    _ -> False
+  }
+  layout_ok && literal_ok && r.access_mode != Read && r.target == rt.target
+    && IrRepr.trivial_bitwise_copy(rt, r.repr)
+    && IrRepr.zero_bit_valid(rt, r.repr)
+    && IrRepr.is_all_zero_fill_constant(rt, value, Con(r.element_type, []), r.repr)
+}
+
+fn example() -> (ModuleReprTable, PendingBufferRange, Allocation) {
+  g = Scope.no_globals()
+  (l, rt) = IrRepr.layout_for_ty(g, IrRepr.analyze_module(g, MacOsArm64), FLOAT)
+  (rt, PendingBufferRange(5, 2, Some(1), Some(7)), Allocation(5, 9, True, 24, 8, l.repr_id, ReadWrite))
+}
+
+@test
+fn checked_mul_and_subtraction_bound_the_whole_range() {
+  (rt, p, a) = example()
+  valid = |index, count| Option.is_some(materialize(
+    rt, PendingBufferRange(logical_index: Some(index), element_count: count, ..p), a, Write, Some(7),
+  ))
+  assert valid(1, 2)
+  assert valid(3, 0)
+  assert !valid(4, 0)
+  assert !valid(-1, 1)
+  assert !valid(1, 3)
+  assert !valid(0, 536870912)
+  assert !valid(536870912, 1)
+  assert materialize(rt, p, Allocation(capacity: 23, ..a), Write, Some(7)) == None
+}
+
+@test
+fn empty_repeats_never_form_an_address() {
+  (rt, p, a) = example()
+  empty = PendingBufferRange(element_count: -1, logical_index: None, ..p)
+  r = materialize(rt, empty, Allocation(capacity: 0, ..a), Write, Some(7))
+  assert Option.map(r, access) == Some(NoAccess)
+}
+
+@test
+fn a_guard_and_a_live_aligned_writable_allocation_are_required() {
+  (rt, p, a) = example()
+  check = |allocation| materialize(rt, p, allocation, Write, Some(7))
+  assert check(Allocation(live: False, ..a)) == None
+  assert check(Allocation(origin: 6, ..a)) == None
+  assert check(Allocation(alignment: 4, ..a)) == None
+  assert check(Allocation(permissions: Read, ..a)) == None
+  assert check(Allocation(repr: -1, ..a)) == None
+  (text, _) = IrRepr.layout_for_ty(Scope.no_globals(), rt, TEXT)
+  assert check(Allocation(repr: text.repr_id, ..a)) == None
+  assert materialize(rt, p, a, Write, Some(8)) == None
+  assert materialize(rt, p, a, Write, None) == None
+}
+
+@test
+fn changed_access_layout_or_allocation_invalidates_the_proof() {
+  (rt, p, a) = example()
+  materialize(rt, p, a, Write, Some(7)) match {
+    None -> assert False
+    Some(r) -> {
+      op = Bytes(9, 8, 16, Write)
+      assert verifies(rt, p, a, Some(7), r, op)
+      assert !verifies(rt, p, a, Some(7), r, Bytes(9, 8, 8, Write))
+      assert !verifies(rt, p, a, Some(7), r, Bytes(9, 8, 16, Read))
+      assert !verifies(rt, p, Allocation(identity: 10, ..a), Some(7), r, op)
+      g = Scope.no_globals()
+      (other, _) = IrRepr.layout_for_ty(g, rt, INT)
+      assert !verifies(rt, p, Allocation(repr: other.repr_id, ..a), Some(7), r, op)
+      replacement = TypeLayout(repr_id: a.repr, ..other)
+      changed = ModuleReprTable(layouts: Table.set(rt.layouts, a.repr, replacement), ..rt)
+      assert !verifies(changed, p, a, Some(7), r, op)
+      assert !zero_fill_value(changed, r, FloatVal(0, 0))
+      assert !verifies(IrRepr.analyze_module(g, Wasm), p, a, Some(7), r, op)
+      assert zero_fill_value(rt, r, FloatVal(0, 0))
+      assert !zero_fill_value(rt, r, FloatVal(-2147483647 - 1, 0))
+      assert !zero_fill_value(rt, r, Num(0))
+    }
+  }
+}

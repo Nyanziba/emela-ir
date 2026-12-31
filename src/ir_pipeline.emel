@@ -1,0 +1,41 @@
+# The shared path between ShowLower and backend-specific argument packing.
+import Core.{Program}
+import IrFacts
+import IrFacts.{FactTable}
+import IrFusion
+import IrHints
+import IrInline
+import IrMeta
+import IrMeta.{OptRemark, ProgramMeta}
+import IrOpt
+import IrShare
+import IrVerify
+import IrVerify.{VerifyError}
+import OptPolicy.{Policy}
+import Target.{Target}
+
+## The metadata records decisions at the verification boundary, before inlining.
+## It describes the input declarations and must not be used to justify new rewrites.
+pub type PipelineOutput(program: Program, meta: ProgramMeta, facts: FactTable, remarks: List[OptRemark])
+
+pub fn run(
+  source: Program,
+  policy: Policy,
+  target: Target,
+  entry_name: String,
+  emit_remarks: Bool,
+) -> PipelineOutput fails VerifyError {
+  fused = IrFusion.fuse(source, policy.optimize, target)
+  optimized = IrOpt.optimize(fused.program, policy)
+  meta = IrMeta.both(fused.meta, optimized.meta)
+  facts = if policy.optimize { IrFacts.harvest(source, meta) } else { IrFacts.empty() }
+  () = IrVerify.verify_with_facts(source, optimized.program, meta, facts)
+  remarks = if emit_remarks {
+    List.append(IrMeta.plan_remarks(meta), IrHints.hints(source))
+  } else {
+    []
+  }
+  inlined = IrInline.inline(optimized.program, policy, target, entry_name)
+  # The array ownership lowering is mandatory even with optional optimization off.
+  PipelineOutput(IrShare.mark(inlined, entry_name), meta, facts, remarks)
+}
