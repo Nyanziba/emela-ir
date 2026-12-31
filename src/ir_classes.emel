@@ -90,7 +90,7 @@ type Flow(e: Core, to: Int)
 
 ## The classes for the functions and consts of a program. All that they use has to be among them.
 pub fn of_program(fns: List[CoreFn]) -> Classes {
-  ends = without_return(fns)
+  ends = Core.without_return(fns)
   (homes, next) = List.fold(fns, from: (Table.empty(), ERRORS + 1), f: |(homes, next), f| {
     locals = Core.highest_id(f.body, List.fold(f.params, from: -1, f: Int.max)) + 1
     # The value of a call that never comes back goes nowhere, although it stands where an array, a
@@ -102,31 +102,6 @@ pub fn of_program(fns: List[CoreFn]) -> Classes {
   none = Table.empty()
   start = Classes(homes, next, Table.empty(), Table.empty(), Table.empty(), [], [], none, none)
   List.fold(fns, from: start, f: walk) |> with_fields_of_all |> settled
-}
-
-## The functions and consts that never come back.
-fn without_return(fns: List[CoreFn]) -> Table[String, Bool] {
-  loop go(ends: Table.empty(), rest: fns) {
-    (found, others) = List.partition(rest, |f| gives_nothing(ends, f.body))
-    if List.is_empty(found) {
-      ends
-    } else {
-      go(List.fold(found, from: ends, f: |t, f| Table.insert(t, f.name, True)), others)
-    }
-  }
-}
-
-fn gives_nothing(ends: Table[String, Bool], e: Core) -> Bool {
-  e match {
-    Let(_, bound, body) -> gives_nothing(ends, bound) || gives_nothing(ends, body)
-    Seq(first, after)   -> gives_nothing(ends, first) || gives_nothing(ends, after)
-    Branch(_, yes, no)  -> gives_nothing(ends, yes) && gives_nothing(ends, no)
-    Select(_, cases)    -> List.all(cases, |c| gives_nothing(ends, c.body))
-    CallFn(name:, ..)   -> Table.contains(ends, name)
-    Prim(name, _)       -> name == "Prelude.exit"
-    Raise(_)            -> True
-    _                   -> False
-  }
 }
 
 ## The numbers of the function or const `name`.
@@ -147,6 +122,11 @@ pub fn holds(st: Classes, class: Int) -> Bool {
 ## which can have such an array from outside.
 pub fn is_tracked(st: Classes, class: Int) -> Bool {
   Table.at(st.tracked, root(st, class)) |> Option.or(False)
+}
+
+## True for the shape of an array that is written out, which is no constructor.
+pub fn is_array(shape: Shape) -> Bool {
+  List.is_empty(shape.all)
 }
 
 ## The key of the field at `index` of a constructor. Fields of different constructors of a type have
@@ -399,7 +379,7 @@ fn follow_fields(
 ) -> (List[Flow], Classes) {
   if to == NONE {
     (into_none(args, rest), st)
-  } else if List.is_empty(shape.all) {
+  } else if is_array(shape) {
     # A literal lowered by IrFill still has one element class, just like Std.Array.from_list.
     (item, st) = part(st, to, ELEMENT)
     (List.fold(args, from: rest, f: |r, v| [Flow(v, item), ..r]), st)

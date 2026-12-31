@@ -219,7 +219,10 @@ fn visit(
       })
       (with_demands(args, demands, rest), g)
     }
-    Make(_, args)      -> (List.fold(args, from: rest, f: |rest, x| [(x, d), ..rest]), g)
+    Make(shape, args) -> {
+      d = if IrClasses.is_array(shape) { Always } else { d }
+      (List.fold(args, from: rest, f: |rest, x| [(x, d), ..rest]), g)
+    }
     Let(id, bound, body) -> path_of(bound) match {
       Some((n, _)) -> ([(body, d), ..rest], part_of(classes, g, base + id, base + n))
       None -> {
@@ -375,6 +378,8 @@ fn a_value_that_is_only_read_is_not_taken() {
 fn what_is_in_an_array_or_a_const_has_no_owner() {
   assert taken_in(Let(2, read(Local(0)), Seq(change(Local(2)), Num(0))), []) == []
   assert taken_in(Seq(Prim("$ir.array_put", [Local(0), Num(0), Local(1)]), Num(0)), []) == [1]
+  literal = Make(Shape(0, 2, []), [Num(0), pair(Local(1), Num(0))])
+  assert taken_in(Seq(literal, Num(0)), []) == [1]
 }
 
 @test

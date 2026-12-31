@@ -676,3 +676,30 @@ pub fn flip_op(op: String) -> String {
     _    -> op
   }
 }
+
+## The functions and consts of `fns` that never come back: they end the program, or always fail. What is
+## after a call of one never runs, and passes may leave it out. Such a call can stand where a value of
+## any type is expected.
+pub fn without_return(fns: List[CoreFn]) -> Table[String, Bool] {
+  loop go(ends: Table.empty(), rest: fns) {
+    (found, others) = List.partition(rest, |f| gives_nothing(ends, f.body))
+    if List.is_empty(found) {
+      ends
+    } else {
+      go(List.fold(found, from: ends, f: |t, f| Table.insert(t, f.name, True)), others)
+    }
+  }
+}
+
+fn gives_nothing(ends: Table[String, Bool], e: Core) -> Bool {
+  e match {
+    Let(_, bound, body) -> gives_nothing(ends, bound) || gives_nothing(ends, body)
+    Seq(first, after)   -> gives_nothing(ends, first) || gives_nothing(ends, after)
+    Branch(_, yes, no)  -> gives_nothing(ends, yes) && gives_nothing(ends, no)
+    Select(_, cases)    -> List.all(cases, |c| gives_nothing(ends, c.body))
+    CallFn(name:, ..)   -> Table.contains(ends, name)
+    Prim(name, _)       -> name == "Prelude.exit"
+    Raise(_)            -> True
+    _                   -> False
+  }
+}

@@ -1,0 +1,93 @@
+# An array that is an element of another one, which was written out, must stay as it is when the array
+# is changed under its old name.
+import Std.Array.{Array}
+
+fn row(n: Int) -> Array[Int] {
+  Array.map(Array.from_list([n, n + 1, n + 2]), |x| x * 10)
+}
+
+fn sum(xs: List[Int]) -> Int {
+  List.fold(xs, 0, |a, x| a + x)
+}
+
+fn at(rows: Array[Array[Int]], i: Int) -> List[Int] {
+  Array.get(rows, i) |> Option.map(Array.to_list) |> Option.or([])
+}
+
+fn put_then_changed() {
+  a = row(1)
+  rows = Array.from_list([a])
+  b = Array.set(a, 0, 7)
+  dbg((sum([1, 2]), at(rows, 0), Array.to_list(b)))
+  ()
+}
+
+fn read_out_then_changed() {
+  a = row(2)
+  rows = Array.from_list([a, row(3)])
+  first = Array.get(rows, 0) |> Option.or(Array.from_list([]))
+  b = Array.set(a, 1, 8)
+  dbg((Array.to_list(first), Array.to_list(b), sum([3, 4])))
+  ()
+}
+
+## The array around it is changed first, and then the element under its old name.
+fn both_changed() {
+  a = row(4)
+  rows = Array.from_list([a, a])
+  others = Array.set(rows, 1, row(5))
+  b = Array.set(a, 2, 9)
+  dbg((at(others, 0), at(others, 1), Array.to_list(b), sum([5])))
+  ()
+}
+
+fn in_a_tuple_in_an_array(n: Int) {
+  a = row(n)
+  pairs = Array.from_list([(n, a), (n + 1, row(n + 1))])
+  b = Array.set(a, 0, 5)
+  shown = List.map(Array.to_list(pairs), |(k, xs)| (k, Array.to_list(xs)))
+  dbg((shown, Array.to_list(b)))
+  ()
+}
+
+fn in_an_array_in_a_tuple(n: Int) {
+  a = row(n)
+  (rows, k) = (Array.from_list([Array.from_list([a])]), n)
+  b = Array.set(a, 0, k)
+  inner = Array.get(rows, 0) |> Option.or(Array.from_list([]))
+  dbg((at(inner, 0), Array.to_list(b)))
+  ()
+}
+
+## Every turn puts the array in a new one and goes on with it changed.
+fn in_every_turn(n: Int) {
+  (last, seen) = loop go(i: 0, a: row(0), seen: []) {
+    if i == n {
+      (a, seen)
+    } else {
+      held = Array.from_list([a])
+      go(i + 1, Array.set(a, i % 3, i), [held, ..seen])
+    }
+  }
+  dbg((Array.to_list(last), List.map(seen, |held| at(held, 0))))
+  ()
+}
+
+fn held_by_a_function(n: Int) {
+  a = row(n)
+  rows = Array.from_list([a])
+  read = |i: Int| at(rows, i)
+  b = Array.set(a, 1, n)
+  dbg((read(0), Array.to_list(b), read(1)))
+  ()
+}
+
+fn main() {
+  put_then_changed()
+  read_out_then_changed()
+  both_changed()
+  in_a_tuple_in_an_array(6)
+  in_an_array_in_a_tuple(7)
+  in_every_turn(4)
+  held_by_a_function(8)
+}
