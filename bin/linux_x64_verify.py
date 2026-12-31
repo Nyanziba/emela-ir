@@ -115,9 +115,15 @@ def dense_leaf(name):
     return [bytes.fromhex(word) for word in pattern.split()]
 
 
+# array_code through the call opcode for allocate. Its displacement varies by build.
+ARRAY_ENTRY = bytes.fromhex("4883ec10 83f900 7d02 33c9 48890424 48894c2408 4889c8 48c1e003 4883c008 e8")
+
+
 def dense_targets(ins, calls, code, entry):
     # A linear disassembly can straddle the first mov after embedded data.
     # Decode each wrapper from the actual rel32 call destination.
+    array = code.find(ARRAY_ENTRY)
+    require(array >= 0 and code.count(ARRAY_ENTRY) == 1, "Dense: expected unique array entry")
     seeds = {"sum32": 2147483647, "and32": 1431655765, "or32": 16, "xor32": 37}
     targets = {}
     for name in DENSE_NAMES:
@@ -136,7 +142,10 @@ def dense_targets(ins, calls, code, entry):
                 suffix = bytes.fromhex("4889c1 488b0424 4883c408")
                 if not (code.startswith(prefix, offset) and code.startswith(suffix, offset + len(prefix) + 4)):
                     continue
-                jump = start + len(prefix) + 4 + len(suffix)
+                rel = offset + len(prefix)
+                if rel + 4 + struct.unpack_from("<i", code, rel)[0] != array:
+                    continue
+                jump = entry + rel + 4 + len(suffix)
             raw = ins.get(jump, (b"",))[0]
             if len(raw) != 5 or raw[0] != 0xe9:
                 continue
@@ -156,18 +165,26 @@ def dense_targets(ins, calls, code, entry):
 def test_dense():
     entry = 0x401000
     code = bytearray()
+    map_calls = []
     lines = []
 
     def emit(raw, mnemonic):
         lines.append(f"{entry + len(code):x}: {raw.hex(' ')}  {mnemonic}")
         code.extend(raw)
 
+    emit(ARRAY_ENTRY[:4], "sub rsp, 16")
+    code.extend(ARRAY_ENTRY[4:])
     for name, prefix in zip(DENSE_NAMES, (
         "b9ffffff7f", "b955555555", "b910000000", "b925000000",
         *(["8b5804 488d6424f8 48890424 4889d9 33c0 e800000000 4889c1 488b0424 4883c408"] * 3),
     )):
         emit(bytes.fromhex("e800000000"), "call wrapper")
-        code.extend(bytes.fromhex(prefix))
+        wrapper = bytearray.fromhex(prefix)
+        if "e800000000" in prefix:
+            rel = wrapper.index(0xe8) + 1
+            map_calls.append(len(code) + rel)
+            struct.pack_into("<i", wrapper, rel, -map_calls[-1] - 4)
+        code.extend(wrapper)
         emit(bytes.fromhex("e900000000"), "jmp leaf")
         for raw in dense_leaf(name):
             emit(raw, "insn")
@@ -182,7 +199,16 @@ def test_dense():
                 raise
         else:
             require(bad is None, f"accepted mutated Dense listing: {bad}")
-    print("PASS Dense called scalar leaves 7/7 and three mutated listings rejected")
+    ins = parse_listing(listing, entry)
+    for rel in map_calls:
+        mutant = code.copy()
+        mutant[rel] ^= 1
+        try:
+            dense_targets(ins, call_targets(ins), mutant, entry)
+        except ValueError:
+            continue
+        raise ValueError("accepted redirected Dense map call")
+    print("PASS Dense called scalar leaves 7/7, rejected three listing and three rel32 mutations")
 
 
 def verify(path, name, adopted):

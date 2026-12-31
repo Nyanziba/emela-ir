@@ -858,18 +858,35 @@ SCOPE_LOCKS = {
 
 
 def scope_digest(module, source):
+    # Keep offsets into the original text, but never anchor a lock inside a literal.
+    code = SOURCE_TOKEN.sub(lambda m: re.sub(r"[^\n]", " ", m[0]), source)
+    if module == "arm_prims":
+        helpers = list(re.finditer(r"^fn on_two\(.*?^}[^\n]*", code, re.M | re.S))
+        if len(helpers) != 1:
+            return None
+        helper = source[helpers[0].start():helpers[0].end()]
+        if arm_lines(helper) != [
+            "fn on_two(form: Int, how: How) -> Operation {",
+            "Operation([form, form], form, how)",
+            "}",
+        ]:
+            return None
     start, end, _ = SCOPE_LOCKS[module]
-    matches = re.findall("^" + start + ".*?" + end, source, re.M | re.S)
+    matches = list(re.finditer("^" + start + ".*?" + end, code, re.M | re.S))
     if len(matches) != 1:
         return None
-    if any(c in matches[0] for c in ("\r", "\t", "\u00a0")):
+    body = source[matches[0].start():matches[0].end()]
+    if any(c in body for c in ("\r", "\t", "\u00a0")):
         return None
-    lines = [line for line in arm_lines(matches[0]) if not line.startswith("#")]
+    lines = [line for line in arm_lines(body) if not line.startswith("#")]
     return hashlib.sha256("\n".join(lines).encode()).hexdigest()
 
 
 def scope_mutations(module, body):
     if module in ("runtime", "x64_runtime"):
+        decoy = 'const DECOY = """\n' + body + '\n"""\n'
+        yield decoy + body.replace("pub fn routines(", "pub  fn routines(", 1).replace(
+            "dense_reduce", "wrong", 1)
         head, expr = body[:-1].split("{", 1)
         yield head + "{ wrong match { dense_reduce ->" + expr + "  }\n}"
         yield head + "{ (|dense_reduce| {" + expr + "  })(wrong)\n}"
@@ -925,6 +942,9 @@ def dense_locks(s):
 
 
 def dense_mutations():
+    old = "Operation([form, form], form, how)"
+    for new in ("Operation([form], form, how)", 'Operation([form, form], form, Routine("wrong"))'):
+        yield ("registration-scope", "arm_prims"), "arm_prims", "fn on_two(", old, new
     for module, signature in (("runtime", "List[Routine] {"), ("x64_runtime", "List[X64Routine] {")):
         for name in ("dense_reduce", "array_same", "array_same_code", "dense_map"):
             yield ("registration-scope", module), module, "pub fn routines(", signature, signature + "\n  " + name + " = wrong"
