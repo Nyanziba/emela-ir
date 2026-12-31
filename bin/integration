@@ -9,6 +9,8 @@ usage() {
 
 root=$(cd "$(dirname "$0")/.." && pwd)
 target=asm
+# Match the final argument of run_gated in run_with_globals.
+scan_enabled=False
 case ${1-} in
   --help|-h) usage; exit 0 ;;
   --target)
@@ -21,9 +23,44 @@ if [ ! -f "$host/src/main.emel" ] || [ ! -f "$host/Pome.toml" ]; then
   exit 2
 fi
 
+# The last `$!` that went into `pids`. Bash with `set -u` refuses `$!` before the first child.
+: &
+known=$!
+wait "$known"
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/emela-ir.XXXXXXXX")
-trap 'rm -r "$tmp"' EXIT
+# The children of this shell that are not waited for yet, each after a space. A job of `start` has a
+# list of its own.
+pids=''
+
+# Stops the children and waits for them, so that nothing writes to $tmp afterwards. Each job does the
+# same for its own child.
+halt() {
+  trap '' HUP INT TERM
+  # The signal may have come before `track`.
+  if [ "$!" != "$known" ]; then pids="$pids $!"; fi
+  for pid in $pids; do kill -TERM "$pid" 2>/dev/null || :; done
+  wait
+  pids=''
+}
+trap 'halt; rm -r "$tmp"' EXIT
 trap 'exit 1' HUP INT TERM
+
+track() {
+  pids="$pids $!"
+  known=$!
+}
+
+# Runs a command that may take long. A shell acts on a signal during `wait`, but not during a command
+# in the foreground. The command has no standard input.
+run() {
+  "$@" &
+  track
+  code=0
+  wait "$known" || code=$?
+  pids=${pids%" $known"}
+  return "$code"
+}
+
 mkdir "$tmp/src"
 cp "$host/Pome.toml" "$tmp/"
 cp "$host"/src/*.emel "$tmp/src/"
@@ -49,12 +86,20 @@ for module in "$root"/src/*.emel; do
   cp "$module" "$tmp/src/"
 done
 
-# The backend sources live in the compiler repository. Apply the new primitive
+# The backend sources live in the compiler repository. Apply the new primitives
 # only to this copy, failing on an incompatible runtime or instruction table.
 (
   cd "$tmp"
-  git apply --whitespace=error "$root/integration/asm-zero.patch" "$root/integration/js-wasm-zero.patch"
+  git apply --whitespace=error \
+    "$root/integration/asm-zero.patch" "$root/integration/js-wasm-zero.patch" \
+    "$root/integration/asm-slice.patch" "$root/integration/js-wasm-slice.patch" \
+    "$root/integration/asm-compare.patch" \
+    "$root/integration/asm-scan.patch" \
+    "$root/integration/asm-concat.patch" "$root/integration/js-wasm-concat.patch" \
+    "$root/integration/asm-dense.patch"
 )
+
+python3 "$root/bin/verify_backends.py" --patched-root "$tmp"
 
 # Match exactly one current pipeline and its backend handoff. A different
 # compiler revision needs a deliberate port rather than an untested splice.
@@ -65,7 +110,7 @@ if ! awk '
     for (i = 2; i <= n; i++) {
       if ((getline) != 1 || $0 != original[i]) exit 1
     }
-    print "  result = IrPipeline.run(source, policy, target, entry_name, Option.is_some(cli.opt_remarks)) escape {"
+    print "  result = IrPipeline.run_with_globals(source, globals, policy, target, entry_name, Option.is_some(cli.opt_remarks)) escape {"
     print "    VerifyError(message:) -> fail Failure(\"error: this is a defect of the compiler: #{message}\")"
     print "  }"
     print "  remarks = result.remarks"
@@ -73,13 +118,22 @@ if ! awk '
     print "  program = result.program"
     for (i = 1; i <= n; i++) {
       if (original[i] == "  program = target match {") backend = 1
-      if (backend) print original[i]
+      if (backend && i < n) print original[i]
     }
+    print "  () = IrPipeline.verify_after_pack(result.program, program, target) escape {"
+    print "    VerifyError(message:) -> fail Failure(\"error: this is a defect of the compiler: #{message}\")"
+    print "  }"
+    print original[n]
     replacements++
     next
   }
+  $0 == "      text = IrMeta.remarks_to_jsonl(built.remarks)" {
+    print "      text = IrMeta.remarks_for_target(built.remarks, Some(target))"
+    serializers++
+    next
+  }
   { print }
-  END { if (imports != 1 || replacements != 1) exit 1 }
+  END { if (imports != 1 || replacements != 1 || serializers != 1) exit 1 }
 ' - "$tmp/src/main.emel" > "$tmp/main.new" <<'EMELA'
   fused = IrFusion.fuse(source, policy.optimize, target)
   optimized = IrOpt.optimize(fused.program, policy)
@@ -113,7 +167,7 @@ fi
 mv "$tmp/main.new" "$tmp/src/main.emel"
 
 seed="$root/seed/emelac.mjs"
-node "$seed" build "$tmp" --lib "$root/lib" --target asm --opt-profile dev -o "$tmp/emelac"
+run node "$seed" build "$tmp" --lib "$root/lib" --target asm --opt-profile dev -o "$tmp/emelac"
 
 run_program() {
   output=$1
@@ -124,12 +178,96 @@ run_program() {
   esac
   if command -v timeout >/dev/null 2>&1; then set -- timeout 30 "$@"; fi
   status=0
-  "$@" </dev/null >"$output.out" 2>"$output.err" || status=$?
+  run "$@" >"$output.out" 2>"$output.err" || status=$?
   if [ "$status" != "$expected" ]; then
     echo "$name (${output##*/}) exited with $status, expected $expected" >&2
     head -n 10 "$output.err" >&2
     exit 1
   fi
+}
+
+# Builds $1 with the seed's dev profile, whose output is the expected one, and runs it.
+reference() {
+  run node "$seed" build "$1" --lib "$2" --target "$target" --opt-profile dev -o "$dir/reference$suffix"
+  run_program "$dir/reference"
+}
+
+same_as_reference() {
+  run_program "$dir/$1"
+  for stream in out err; do
+    diff -u "$dir/reference.$stream" "$dir/$1.$stream"
+  done
+}
+
+# Fails unless the pass $2 adopted its fast path $3, by the remarks $4, in exactly the functions after
+# them, and always in the stage $1. The stage does not select the remarks: one of a wrong stage counts
+# too.
+expect_adopted_at() {
+  node -e '
+    const [stage, pass, reason, file, ...expected] = process.argv.slice(1)
+    const rows = require("node:fs").readFileSync(file, "utf8").split("\n").filter(Boolean)
+      .map(line => JSON.parse(line))
+    const adopted = rows.filter(r => r.pass === pass && r.kind === "FastPathAdopted" &&
+      r.reason_code === reason)
+    const found = [...new Set(adopted.map(r => r.fn_symbol))].sort()
+    if (JSON.stringify(found) !== JSON.stringify(expected.sort())) {
+      throw new Error(`${file}: expected ${reason} in [${expected}], found [${found}]`)
+    }
+    const misplaced = adopted.filter(r => r.stage !== stage).map(r => `${r.fn_symbol} in ${r.stage}`)
+    if (misplaced.length !== 0) {
+      throw new Error(`${file}: expected ${reason} in ${stage} only, found [${misplaced}]`)
+    }
+  ' "$@"
+}
+
+expect_adopted() {
+  expect_adopted_at Stage2 "$@"
+}
+
+# The kernels of JS are for its own exit, and those of the other targets for the shared one.
+expect_dense_kernel() {
+  if [ "$target" = js ]; then stage=Stage1; else stage=Stage2; fi
+  expect_adopted_at "$stage" IrDenseKernel "$@"
+}
+
+expect_fills() {
+  expect_adopted IrBulkFill zero_fill "$@"
+}
+
+expect_bulk_copies() {
+  expect_adopted IrBulkCopy bulk_copy "$@"
+}
+
+expect_bulk_compare() {
+  expect_adopted IrBulkCompare bulk_compare "$@"
+}
+
+# Fails if any pass gives the reason $1 for a fast path in the remarks $2.
+expect_no_reason() {
+  node -e '
+    const [reason, file] = process.argv.slice(1)
+    const rows = require("node:fs").readFileSync(file, "utf8").split("\n").filter(Boolean)
+      .map(line => JSON.parse(line))
+    const adopted = rows.filter(r => r.kind === "FastPathAdopted" && r.reason_code === reason)
+      .map(r => `${r.pass} in ${r.fn_symbol}`)
+    if (adopted.length !== 0) {
+      throw new Error(`${file}: expected no ${reason}, found [${adopted}]`)
+    }
+  ' "$@"
+}
+
+# Remarks that cannot be read or parsed are a failure too.
+expect_nothing_adopted() {
+  node -e '
+    const [file] = process.argv.slice(1)
+    const rows = require("node:fs").readFileSync(file, "utf8").split("\n").filter(Boolean)
+      .map(line => JSON.parse(line))
+    const adopted = rows.filter(r => r.kind === "FastPathAdopted")
+      .map(r => `${r.pass} in ${r.fn_symbol}`)
+    if (adopted.length !== 0) {
+      throw new Error(`${file}: the dev profile adopted fast paths: [${adopted}]`)
+    }
+  ' "$1"
 }
 
 check_program() {
@@ -138,9 +276,7 @@ check_program() {
   mkdir "$dir"
   expected=0
   if [ "$name" = ir_fusion_defect.emel ]; then expected=101; fi
-  set -- build "$1" --lib "$root/lib" --target "$target"
-  node "$seed" "$@" --opt-profile dev -o "$dir/reference$suffix"
-  run_program "$dir/reference"
+  reference "$1" "$root/lib"
   if [ "$expected" = 101 ]; then
     grep -qx 'defect: division by zero' "$dir/reference.err" || {
       echo "Unexpected defect in $name" >&2
@@ -148,12 +284,91 @@ check_program() {
       exit 1
     }
   fi
-  for profile in dev balanced; do
-    "$tmp/emelac" "$@" --opt-profile "$profile" --opt-remarks "$dir/$profile.jsonl" -o "$dir/$profile$suffix"
-    run_program "$dir/$profile"
-    for stream in out err; do
-      diff -u "$dir/reference.$stream" "$dir/$profile.$stream"
-    done
+  profiles='dev balanced'
+  case $name in
+    ir_zero_fill.emel|ir_zero_fill_edge.emel|ir_bulk_copy.emel|ir_bulk_compare.emel|ir_bulk_scan.emel|ir_concat_adoption.emel|ir_concat_edge.emel|ir_dense_phase1_e2e.emel|ir_opt_arrays.emel|ir_fusion_lists.emel|arrays_in_array_literals.emel)
+      profiles='dev balanced speed size low-memory' ;;
+  esac
+  for profile in $profiles; do
+    run "$tmp/emelac" build "$1" --lib "$root/lib" --target "$target" --opt-profile "$profile" \
+      --opt-remarks "$dir/$profile.jsonl" -o "$dir/$profile$suffix"
+    same_as_reference "$profile"
+    if [ "$profile" = dev ]; then
+      expect_nothing_adopted "$dir/dev.jsonl"
+      continue
+    fi
+    case $name in
+      # Never in Main.fallbacks.
+      ir_zero_fill.emel) expect_fills "$dir/$profile.jsonl" Main.main ;;
+      # Never in Main.fallbacks, Main.generic or Main.noted.
+      ir_zero_fill_edge.emel)
+        expect_fills "$dir/$profile.jsonl" \
+          Main.SHARED Main.held Main.lengths Main.returned Main.under_pressure ;;
+      # Never in Main.fallbacks, Main.generic_slice or Main.noted.
+      ir_bulk_copy.emel)
+        expect_bulk_copies "$dir/$profile.jsonl" \
+          Main.effects Main.held Main.lengths Main.scalars Main.under_pressure ;;
+      # Never in Main.fallbacks, Main.generic_eq or Main.main. JS and WASM keep their own equality.
+      ir_bulk_compare.emel)
+        if [ "$target" = asm ]; then
+          expect_bulk_compare "$dir/$profile.jsonl" \
+            Main.effects Main.lengths Main.scalars Main.shared_headers
+        else
+          expect_no_reason bulk_compare "$dir/$profile.jsonl"
+        fi ;;
+      ir_concat_edge.emel)
+        if [ "$target" != js ]; then
+          node -e '
+            const [file, profile] = process.argv.slice(1)
+            const rows = require("node:fs").readFileSync(file, "utf8").trim().split("\n").map(JSON.parse)
+              .filter(r => r.pass === "IrConcat" && r.fn_symbol === "Main.wide")
+            const over = rows.filter(r => r.reason_code === "concat_piece_budget")
+            const taken = rows.filter(r => r.kind === "FastPathAdopted")
+            if (profile === "size" ? over.length !== 1 || over[0].evidence.estimated_cost !== 5 ||
+                over[0].evidence.threshold !== 4 || taken.length !== 0 :
+                over.length !== 0 || taken.length !== 1 || taken[0].reason_code !== "string_concat")
+              throw new Error(file + JSON.stringify(rows))
+          ' "$dir/$profile.jsonl" "$profile"
+        fi ;;
+      ir_concat_adoption.emel)
+        if [ "$target" = js ]; then
+          expect_no_reason string_concat "$dir/$profile.jsonl"
+          expect_no_reason bytes_concat "$dir/$profile.jsonl"
+        else
+          expect_adopted IrConcat string_concat "$dir/$profile.jsonl" Main.main
+          expect_adopted IrConcat bytes_concat "$dir/$profile.jsonl" Main.main
+        fi ;;
+      ir_bulk_scan.emel)
+        if [ "$scan_enabled" = True ] && [ "$target" = asm ]; then
+          expect_adopted IrBulkScan bulk_scan "$dir/$profile.jsonl" \
+            Main.captured Main.captured_bool Main.lengths Main.flags Main.effects Main.gc_pressure
+        else
+          expect_no_reason bulk_scan "$dir/$profile.jsonl"
+        fi ;;
+      ir_dense_phase1_e2e.emel)
+        if [ "$target" = asm ]; then
+          node -e '
+            const rows = require("node:fs").readFileSync(process.argv[1], "utf8").trim().split("\n").map(JSON.parse)
+              .filter(r => r.pass === "IrDenseLower")
+            for (const owner of ["Main.decrement", "Main.seeded"]) {
+              const found = rows.filter(r => r.fn_symbol === owner)
+              if (found.length !== 1 || found[0].kind !== "FastPathDowngraded" ||
+                  found[0].reason_code !== (owner === "Main.seeded" ? "ordered_fold" : "unsupported_payload")) throw new Error(JSON.stringify(rows))
+            }
+          ' "$dir/$profile.jsonl"
+        fi
+        for op in sum32 and32 or32 xor32 copy_words inc32 not_bool; do
+          if [ "$target" = asm ]; then
+            expect_adopted IrDenseLower "\$ir.dense_$op" "$dir/$profile.jsonl" "Main.$op"
+          else
+            expect_no_reason "\$ir.dense_$op" "$dir/$profile.jsonl"
+          fi
+        done ;;
+      ir_dense_kernel.emel)
+        for reason in independent_map reassociable_reduction ordered_fold ordered_scan; do
+          expect_dense_kernel "$reason" "$dir/$profile.jsonl" Main.main
+        done ;;
+    esac
   done
   if [ "$name" = ir_opt_arrays.emel ]; then
     node -e '
@@ -164,31 +379,63 @@ check_program() {
       }
     ' <"$dir/balanced.jsonl"
   fi
-  if [ "$name" = ir_zero_fill.emel ]; then
-    node -e '
-      const fs = require("node:fs")
-      const fills = file => fs.readFileSync(file, "utf8").split("\n").filter(Boolean)
-        .map(line => JSON.parse(line)).filter(r => r.pass === "IrBulkFill" &&
-          r.kind === "FastPathAdopted" && r.reason_code === "zero_fill")
-      const sites = fills(process.argv[2])
-      if (fills(process.argv[1]).length || sites.length !== 1 || sites[0].fn_symbol !== "Main.main") {
-        throw new Error("expected zero fills only in balanced Main.main, never in Main.fallbacks")
-      }
-    ' "$dir/dev.jsonl" "$dir/balanced.jsonl"
+  echo "ok $target $name ($profiles)"
+}
+
+# Asking for remarks must not change the program, and the same input must give the same remarks.
+check_remarks() {
+  name=${1##*/}
+  dir=$tmp/$target-remarks-$name
+  mkdir "$dir"
+  expected=0
+  reference "$1" "$root/lib"
+  for profile in dev balanced; do
+    set -- "$1" --lib "$root/lib" --target "$target" --opt-profile "$profile"
+    run "$tmp/emelac" build "$@" -o "$dir/$profile-plain$suffix"
+    run "$tmp/emelac" build "$@" --opt-remarks "$dir/$profile-1.jsonl" -o "$dir/$profile-1$suffix"
+    run "$tmp/emelac" build "$@" --opt-remarks "$dir/$profile-2.jsonl" -o "$dir/$profile-2$suffix"
+    for output in plain 1 2; do same_as_reference "$profile-$output"; done
+    cmp "$dir/$profile-1.jsonl" "$dir/$profile-2.jsonl"
+    if [ "$target" = js ]; then
+      cmp "$dir/$profile-plain.mjs" "$dir/$profile-1.mjs"
+      cmp "$dir/$profile-1.mjs" "$dir/$profile-2.mjs"
+    fi
+  done
+  expect_nothing_adopted "$dir/dev-1.jsonl"
+  # Two empty files would be equal too.
+  test -s "$dir/balanced-1.jsonl" || { echo "No remarks for $name in $target" >&2; exit 1; }
+  echo "ok $target $name with and without remarks"
+}
+
+# Fails unless exactly $1 lines of the file $2 are $3.
+expect_lines() {
+  # grep exits 1 when it finds none, which may be the expected count; status >= 2 is an error.
+  status=0
+  found=$(grep -cFx -e "$3" "$2") || status=$?
+  if [ "$status" -gt 1 ] || [ "$found" != "$1" ]; then
+    echo "Expected $1 lines '$3' in $2, found ${found:-none} (grep status $status)" >&2
+    exit 1
   fi
-  echo "ok $target $name"
+}
+
+# Copies the library to $tmp/$1-lib with the line $3 of its file $2 replaced by $4.
+replace_library() {
+  cp -R "$root/lib" "$tmp/$1-lib"
+  original=$root/lib/$2
+  replaced=$tmp/$1-lib/$2
+  expect_lines 1 "$original" "$3"
+  expect_lines 0 "$original" "$4"
+  from=$3 to=$4 awk '$0 == ENVIRON["from"] { $0 = ENVIRON["to"] } { print }' "$original" > "$replaced"
+  expect_lines 0 "$replaced" "$3"
+  expect_lines 1 "$replaced" "$4"
 }
 
 # The type argument need not be the element type in a replacement library.
 # Keep the same body so that this specifically exercises the signature check.
-cp -R "$root/lib" "$tmp/option-lib"
-sed 's/repeat\[A\](value: A, count: Int) -> Array\[A\]/repeat[A](value: Option[A], count: Int) -> Array[Option[A]]/' \
-  "$root/lib/std/array.emel" > "$tmp/option-lib/std/array.emel"
-if cmp -s "$root/lib/std/array.emel" "$tmp/option-lib/std/array.emel"; then
-  echo "Could not substitute the signature of Std.Array.repeat" >&2
-  exit 1
-fi
-cat > "$tmp/option.emel" <<'EMELA'
+replace_library repeat-signature std/array.emel \
+  'pub fn repeat[A](value: A, count: Int) -> Array[A] {' \
+  'pub fn repeat[A](value: Option[A], count: Int) -> Array[Option[A]] {'
+cat > "$tmp/repeat-signature.emel" <<'EMELA'
 import Std.Array
 import Std.Array.{Array}
 fn main() {
@@ -198,26 +445,297 @@ fn main() {
 }
 EMELA
 
+# Here the signature stays and the body gives one element more, so a fill that goes by the name and
+# the type alone changes the output.
+replace_library repeat-body std/array.emel \
+  '  xs = loop go(n: count, acc: []) {' \
+  '  xs = loop go(n: count, acc: [value]) {'
+cat > "$tmp/repeat-body.emel" <<'EMELA'
+import Std.Array
+import Std.Process.{Stdout, SystemStdout}
+fn main() {
+  xs = Array.repeat(0, 3)
+  with SystemStdout {
+    out <- Stdout
+    out.print_line("#{Array.size(xs)} #{Array.to_list(xs)}")
+  }
+}
+EMELA
+
+# The same two attacks on slice. Here the wrong body gives the first element again at the end.
+replace_library slice-signature std/array.emel \
+  'pub fn slice[A](a: Array[A], from: Int, to: Int) -> Array[A] {' \
+  'pub fn slice[A](a: Array[Option[A]], from: Int, to: Int) -> Array[Option[A]] {'
+cat > "$tmp/slice-signature.emel" <<'EMELA'
+import Std.Array
+import Std.Array.{Array}
+fn main() {
+  xs: Array[Option[Int]] = Array.from_list([Some(1), None, Some(3), Some(4)])
+  part = Array.slice(xs, 1, 3)
+  assert Array.to_list(part) == [None, Some(3)]
+}
+EMELA
+
+replace_library slice-body std/array.emel \
+  '    xs = loop go(i: hi, acc: []) {' \
+  '    xs = loop go(i: hi, acc: [item_at(a, lo)]) {'
+cat > "$tmp/slice-body.emel" <<'EMELA'
+import Std.Array
+import Std.Process.{Stdout, SystemStdout}
+fn main() {
+  part = Array.slice(Array.from_list([10, 11, 12, 13, 14]), -2, 3)
+  with SystemStdout {
+    out <- Stdout
+    out.print_line("#{Array.size(part)} #{Array.to_list(part)}")
+  }
+}
+EMELA
+
+# Std.Array.slice itself stays, but Int.max, which it clamps the range with, gives 1 for -2 and 0.
+replace_library slice-helper int.emel \
+  '  if a < b { b } else { a }' \
+  '  if a < b { b + 1 } else { a }'
+cp "$tmp/slice-body.emel" "$tmp/slice-helper.emel"
+
+# Arrays of the same size are equal here, whatever their elements are.
+replace_library compare-array std/array.emel \
+  'pub type Array[A] derive Eq, Ord, Show' \
+  'pub type Array[A] derive Ord, Show'
+cat >> "$tmp/compare-array-lib/std/array.emel" <<'EMELA'
+
+impl Array[A: Eq]: Eq {
+  fn eq(self, other) {
+    size(self) == size(other)
+  }
+}
+EMELA
+cat > "$tmp/compare-array.emel" <<'EMELA'
+import Std.Array
+import Std.Process.{Stdout, SystemStdout}
+fn main() {
+  a = Array.from_list([1])
+  b = Array.from_list([2])
+  with SystemStdout {
+    out <- Stdout
+    out.print_line("#{a == b} #{a != b}")
+  }
+}
+EMELA
+
+# The equality of Array stays, but the one of its elements gives True for True and False.
+replace_library compare-bool bool.emel \
+  '  derive Eq, Ord, Show' \
+  '  derive Ord, Show'
+cat >> "$tmp/compare-bool-lib/bool.emel" <<'EMELA'
+
+impl Bool: Eq {
+  fn eq(self, other) {
+    True
+  }
+}
+EMELA
+cat > "$tmp/compare-bool.emel" <<'EMELA'
+import Std.Array
+import Std.Process.{Stdout, SystemStdout}
+fn main() {
+  a = Array.from_list([True])
+  b = Array.from_list([False])
+  with SystemStdout {
+    out <- Stdout
+    out.print_line("#{a == b} #{a != b}")
+  }
+}
+EMELA
+
+replace_library dense-map std/array.emel \
+  '  from_list(List.map(to_list(a), f))' \
+  '  from_list(List.reverse(List.map(to_list(a), f)))'
+cat > "$tmp/dense-map.emel" <<'EMELA'
+import Std.Array
+import Std.Array.{Array}
+fn add(a: Array[Int]) -> Array[Int] {
+  Array.map(a, |x| x + 1)
+}
+fn main() {
+  assert Array.to_list(add(Array.from_list([1, 2, 3]))) == [4, 3, 2]
+}
+EMELA
+
+# Each element goes into the fold twice here.
+replace_library fold-body std/array.emel \
+  '    if i == size(a) { acc } else { go(i + 1, f(acc, item_at(a, i))) }' \
+  '    if i == size(a) { acc } else { go(i + 1, f(f(acc, item_at(a, i)), item_at(a, i))) }'
+cat > "$tmp/fold-body.emel" <<'EMELA'
+import Std.Array
+import Std.Array.{Array}
+import Std.Process.{Stdout, SystemStdout}
+fn total(a: Array[Int]) -> Int {
+  Array.fold(a, from: 10, f: |acc, x| acc + x)
+}
+fn main() {
+  n = total(Array.from_list([1, 2, 3]))
+  with SystemStdout {
+    out <- Stdout
+    out.print_line("#{n}")
+  }
+}
+EMELA
+
+# The body stays, but the type argument is not the type of the elements.
+replace_library fold-signature std/array.emel \
+  'pub fn fold[A, B](a: Array[A], from: B, f: fn(B, A) -> B) -> B {' \
+  'pub fn fold[A, B](a: Array[Option[A]], from: B, f: fn(B, Option[A]) -> B) -> B {'
+cat > "$tmp/fold-signature.emel" <<'EMELA'
+import Std.Array
+import Std.Process.{Stdout, SystemStdout}
+fn main() {
+  n = Array.fold(Array.from_list([Some(1), None, Some(3)]), from: 10, f: |acc, _| acc + 1)
+  with SystemStdout {
+    out <- Stdout
+    out.print_line("#{n}")
+  }
+}
+EMELA
+
+if [ "$scan_enabled" = True ]; then
+replace_library scan-signature std/array.emel \
+  'pub fn find_index[A](a: Array[A], f: fn(A) -> Bool) -> Option[Int] {' \
+  'pub fn find_index[A, B](a: Array[B], f: fn(B) -> Bool) -> Option[Int] {'
+cat > "$tmp/scan-signature.emel" <<'EMELA'
+import Std.Array
+import Std.Array.{Array}
+fn main() {
+  xs: Array[Int] = Array.from_list([1, 257])
+  assert Array.find_index(xs, |x| x == 257) == Some(1)
+}
+EMELA
+replace_library scan-body std/array.emel '      Some(i)' '      Some(i + 1)'
+cat > "$tmp/scan-body.emel" <<'EMELA'
+import Std.Array
+import Std.Array.{Array}
+fn main() {
+  xs: Array[UInt8] = Array.from_list([1, 255])
+  assert Array.find_index(xs, |x| x == 255) == Some(2)
+}
+EMELA
+fi
+
+# The operands of append are the other way round, so a join in source order changes the output.
+replace_library concat-string-swapped string.emel \
+  '  concat([a, b])' \
+  '  concat([b, a])'
+cat > "$tmp/concat-string-swapped.emel" <<'EMELA'
+import Std.Process.{Stdout, SystemStdout}
+fn main() {
+  with SystemStdout {
+    out <- Stdout
+    out.print_line(String.append("ab", "cd"))
+  }
+}
+EMELA
+
+replace_library concat-bytes-swapped std/bytes.emel \
+  '  concat([a, b])' \
+  '  concat([b, a])'
+cat > "$tmp/concat-bytes-swapped.emel" <<'EMELA'
+import Std.Bytes
+import Std.Process.{Stdout, SystemStdout}
+fn main() {
+  with SystemStdout {
+    out <- Stdout
+    out.print_line(Bytes.to_hex(Bytes.append(Bytes.hex("01"), Bytes.hex("02"))))
+  }
+}
+EMELA
+
+# Here append gives its first operand twice.
+replace_library concat-string-twice string.emel \
+  '  concat([a, b])' \
+  '  concat([a, a, b])'
+cp "$tmp/concat-string-swapped.emel" "$tmp/concat-string-twice.emel"
+
+replace_library concat-bytes-twice std/bytes.emel \
+  '  concat([a, b])' \
+  '  concat([a, a, b])'
+cp "$tmp/concat-bytes-swapped.emel" "$tmp/concat-bytes-twice.emel"
+
+# Replace each intrinsic declaration itself with an ordinary function of the same type.
+replace_concat() {
+  replace_library "$1" "$2" "$3" "$4"
+  file=$tmp/$1-lib/$2
+  line=$4 awk '
+    NR > 1 && $0 == ENVIRON["line"] {
+      if (last != "@intrinsic") exit 1
+      last = $0
+      next
+    }
+    NR > 1 { print last }
+    { last = $0 }
+    END { print last }
+  ' "$file" > "$file.new"
+  mv "$file.new" "$file"
+}
+replace_concat concat-string-body string.emel \
+  'pub fn concat(parts: List[String]) -> String' \
+  'pub fn concat(parts: List[String]) -> String { "changed" }'
+cat > "$tmp/concat-string-body.emel" <<'EMELA'
+fn main() {
+  assert String.concat(["a", "b"]) == "changed"
+}
+EMELA
+replace_concat concat-bytes-body std/bytes.emel \
+  'pub fn concat(parts: List[Bytes]) -> Bytes' \
+  'pub fn concat(parts: List[Bytes]) -> Bytes { of_bytes([9]) }'
+cat > "$tmp/concat-bytes-body.emel" <<'EMELA'
+import Std.Bytes
+fn main() {
+  assert Bytes.concat([Bytes.hex("01"), Bytes.hex("02")]) == Bytes.hex("09")
+}
+EMELA
+
+# Checks the attack $1. The output of the seed must be the line $3, if given, with no extra
+# output. No profile may adopt any of the space-separated reasons in $2.
 check_replacement() {
-  name=option.emel
+  name=$1.emel
+  dir=$tmp/$target-replacement-$1
+  mkdir "$dir"
   expected=0
-  out="$tmp/$target-option"
-  "$tmp/emelac" build "$tmp/option.emel" --lib "$tmp/option-lib" --target "$target" \
-    --opt-profile balanced --opt-remarks "$out.jsonl" -o "$out$suffix"
-  if grep -q '"reason_code":"zero_fill"' "$out.jsonl"; then
-    echo "Substituted Option element was treated as an Int in $target" >&2
-    exit 1
+  reference "$tmp/$name" "$tmp/$1-lib"
+  if [ -n "${3-}" ]; then
+    printf '%s\n' "$3" | diff -u - "$dir/reference.out"
   fi
-  run_program "$out"
-  echo "ok $target replacement repeat signature"
+  for profile in dev balanced speed size low-memory; do
+    run "$tmp/emelac" build "$tmp/$name" --lib "$tmp/$1-lib" --target "$target" \
+      --opt-profile "$profile" --opt-remarks "$dir/$profile.jsonl" -o "$dir/$profile$suffix"
+    for reason in $2; do
+      expect_no_reason "$reason" "$dir/$profile.jsonl"
+    done
+    same_as_reference "$profile"
+  done
+  echo "ok $target replacement $1"
+}
+
+# Runs a check in the background. The job stops its own child when it is stopped. Some shells ignore
+# INT in the background for good, so `halt` sends TERM.
+start() {
+  (
+    pids=''
+    trap halt EXIT
+    trap 'exit 1' HUP INT TERM
+    "$@"
+  ) &
+  track
 }
 
 # Batches keep different compiles isolated and bound the number of processes.
 drain() {
   failed=0
-  for pid in $pids; do wait "$pid" || failed=1; done
+  for pid in $pids; do
+    wait "$pid" || failed=1
+    # The system may give the number of a finished job to another process.
+    pids=${pids#" $pid"}
+  done
   if [ "$failed" != 0 ]; then exit 1; fi
-  pids=''
 }
 targets=$target
 if [ "$target" = all ]; then targets="asm js wasm"; fi
@@ -227,16 +745,52 @@ for target in $targets; do
     wasm) suffix=.wasm ;;
     asm)  suffix='' ;;
   esac
-  pids=''
   count=0
   for file in "$root"/tests/programs/*.emel; do
     test -f "$file" || { echo "No IR programs found" >&2; exit 1; }
-    check_program "$file" &
-    pids="$pids $!"
+    start check_program "$file"
     count=$((count + 1))
     if [ $((count % 4)) = 0 ]; then drain; fi
   done
   drain
-  check_replacement
-  echo "$count $target programs matched the seed in both dev and balanced"
+  start check_remarks "$root/tests/programs/ir_opt_arrays.emel"
+  start check_remarks "$root/tests/programs/ir_zero_fill.emel"
+  start check_remarks "$root/tests/programs/ir_bulk_copy.emel"
+  start check_remarks "$root/tests/programs/ir_dense_kernel.emel"
+  drain
+  # The other targets may have no remarks for this program, which check_remarks refuses.
+  if [ "$target" = asm ]; then
+    start check_remarks "$root/tests/programs/ir_bulk_compare.emel"
+    if [ "$scan_enabled" = True ]; then
+      start check_remarks "$root/tests/programs/ir_bulk_scan.emel"
+    fi
+    drain
+  fi
+  start check_replacement repeat-signature zero_fill
+  start check_replacement repeat-body zero_fill '4 [0, 0, 0, 0]'
+  start check_replacement slice-signature bulk_copy
+  start check_replacement slice-body bulk_copy '4 [10, 11, 12, 10]'
+  drain
+  start check_replacement slice-helper bulk_copy '2 [11, 12]'
+  start check_replacement compare-array bulk_compare 'True False'
+  start check_replacement compare-bool bulk_compare 'True False'
+  drain
+  start check_replacement concat-string-swapped string_concat 'cdab'
+  start check_replacement concat-bytes-swapped bytes_concat '0201'
+  start check_replacement concat-string-twice string_concat 'ababcd'
+  start check_replacement concat-bytes-twice bytes_concat '010102'
+  drain
+  start check_replacement concat-string-body string_concat
+  start check_replacement concat-bytes-body bytes_concat
+  drain
+  start check_replacement dense-map '$ir.dense_inc32 independent_map'
+  start check_replacement fold-body 'reassociable_reduction ordered_fold $ir.dense_sum32' 22
+  start check_replacement fold-signature 'reassociable_reduction ordered_fold' 13
+  drain
+  if [ "$scan_enabled" = True ]; then
+    start check_replacement scan-signature bulk_scan
+    start check_replacement scan-body bulk_scan
+    drain
+  fi
+  echo "$count $target programs matched the seed in dev and balanced, and the main ones in all profiles"
 done

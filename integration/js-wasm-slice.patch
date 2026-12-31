@@ -1,0 +1,101 @@
+--- a/src/js_prims.emel
++++ b/src/js_prims.emel
+@@ -284,6 +284,10 @@
+ fn of_three(name: String, a: Js, b: Js, c: Js) -> Js {
+   name match {
+     "Std.Bytes.slice_between" -> JsCode.method(a, "substring", [b, c])
++    "$ir.array_slice" -> {
++      elements = JsCode.with_trace(JsCode.method(JsCode.member(a, "f"), "slice", [b, c]), READS)
++      JsCode.object([("t", JsCode.literal("0")), ("f", elements)])
++    }
+     "$ir.array_put"           -> JsCode.assignment(element(a, b), c)
+     "$ir.array_set"           -> acting("$array_set", [a, b, c])
+     "Std.Fs.write_file"       -> acting("$fs_write_file", [a, b, c])
+--- a/src/wasm_code.emel
++++ b/src/wasm_code.emel
+@@ -73,6 +73,7 @@
+ pub const FN_CONST_OPEN = 28
+ pub const FN_CONST_FAILED = 29
+ pub const FN_ARRAY_ZERO = 30
++pub const FN_ARRAY_SLICE = 31
+
+ # ---- Numbers ----
+
+--- a/src/wasm_codegen.emel
++++ b/src/wasm_codegen.emel
+@@ -92,6 +92,7 @@
+   FN_ARRAY_COPY,
+   FN_ARRAY_FILL,
+   FN_ARRAY_ZERO,
++  FN_ARRAY_SLICE,
+   FN_BOX,
+   FN_COMPARE,
+   FN_CONCAT,
+@@ -1699,6 +1700,7 @@
+     ("Float.to_bits", [a]) -> give(real_bits(gen(env, g, a, Real, False)), ULong, want, last)
+     ("$ir.array_fill", _) -> by_runtime(FN_ARRAY_FILL)
+     ("$ir.array_zero", [_]) -> by_runtime(FN_ARRAY_ZERO)
++    ("$ir.array_slice", [_, _, _]) -> by_runtime(FN_ARRAY_SLICE)
+     ("$ir.array_copy", _) -> by_runtime(FN_ARRAY_COPY)
+     ("String.concat", _) -> by_runtime(FN_CONCAT)
+     ("Std.Bytes.concat", _) -> by_runtime(FN_CONCAT)
+--- a/src/wasm_facts.emel
++++ b/src/wasm_facts.emel
+@@ -550,6 +550,7 @@
+     "Std.Array.from_list"      -> True
+     "$ir.array_fill"           -> True
+     "$ir.array_zero"           -> True
++    "$ir.array_slice"          -> True
+     "$ir.array_copy"           -> True
+     "$ir.array_set"            -> True
+     "Std.Process.arg_at"       -> True
+--- a/src/wasm_kinds.emel
++++ b/src/wasm_kinds.emel
+@@ -250,6 +250,7 @@
+     "$ir.array_set"              -> Signature([Word, Small, Word], Word)
+     "$ir.array_fill"             -> Signature([Word, Small], Word)
+     "$ir.array_zero"             -> Signature([Small], Word)
++    "$ir.array_slice"            -> Signature([Word, Small, Small], Word)
+     "$ir.array_copy"             -> Signature([Word], Word)
+     "$ir.share"                  -> Signature([Word], Word)
+     "$ir.share_if"               -> Signature([Address, Word], Word)
+--- a/src/wasm_runtime.emel
++++ b/src/wasm_runtime.emel
+@@ -45,6 +45,7 @@
+   FIRST_STACK,
+   FN_ARRAY_COPY,
+   FN_ARRAY_ZERO,
++  FN_ARRAY_SLICE,
+   FN_COLLECT,
+   FN_COMPARE,
+   FN_CONST_FAILED,
+@@ -181,6 +182,7 @@
+   ("const_open", "cell:i32 name:i64 -> i32", CONST_OPEN),
+   ("const_failed", "cell:i32 prefix:i64 -> | v:i64", CONST_FAILED),
+   ("array_zero", "n:i32 -> i64 | p:i32", ARRAY_ZERO),
++  ("array_slice", "a:i64 lo:i32 hi:i32 -> i64 | p:i32 n:i32", ARRAY_SLICE),
+   # Only for the routines themselves.
+   ("ensure", "to:i32 -> i32 | need:i32 have:i32 step:i32", ENSURE),
+   ("taken", "size:i32 ->", TAKEN),
+@@ -853,6 +855,13 @@
+   p word
+ """
+
++const ARRAY_SLICE = """
++  hi lo - n:= 3 << 8 + a 0L 0L 0L take() p:= 0 i32!0
++  p n i32!4
++  p 8 + a wrap 8 + lo 3 << + n 3 << copy
++  p word
++"""
++
+ const ARRAY_COPY = """
+   a wrap i32@4 n:= 3 << 8 + a 0L 0L 0L take() p:= 0 i32!0
+   p n i32!4
+@@ -965,6 +974,7 @@
+   assert number("of_chunks") == Some(FN_OF_CHUNKS)
+   assert number("array_copy") == Some(FN_ARRAY_COPY)
+   assert number("array_zero") == Some(FN_ARRAY_ZERO)
++  assert number("array_slice") == Some(FN_ARRAY_SLICE)
+   assert number("write") == Some(FN_WRITE)
+   assert number("div_zero") == Some(FN_DIV_ZERO)
+   assert number("const_failed") == Some(FN_CONST_FAILED)

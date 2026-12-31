@@ -1,0 +1,128 @@
+--- a/src/wasm_code.emel
++++ b/src/wasm_code.emel
+@@ -74,6 +74,7 @@
+ pub const FN_CONST_FAILED = 29
+ pub const FN_ARRAY_ZERO = 30
+ pub const FN_ARRAY_SLICE = 31
++pub const FN_CONCAT_PARTS = 32
+ 
+ # ---- Numbers ----
+ 
+--- a/src/wasm_codegen.emel
++++ b/src/wasm_codegen.emel
+@@ -96,6 +96,7 @@
+   FN_BOX,
+   FN_COMPARE,
+   FN_CONCAT,
++  FN_CONCAT_PARTS,
+   FN_CONST_FAILED,
+   FN_CONST_OPEN,
+   FN_DIV_ZERO,
+@@ -872,6 +873,19 @@
+   }
+ }
+ 
++## Inspect the verified Cons literal before push would allocate its cells.
++fn short_concat(list: Core) -> Option[List[Core]] {
++  loop go(node: list, rev: [], count: 0) {
++    node match {
++      Num(0) -> Some(List.reverse(rev))
++      Make(shape, [part, rest]) where count < 4 && shape == Scope.cons_shape() -> {
++        go(rest, [part, ..rev], count + 1)
++      }
++      _ -> None
++    }
++  }
++}
++
+ fn gen_join(env: Env, g: Gen, parts: List[Core], want: Kind, last: Bool) -> Gen {
+   count = List.length(parts)
+   if count > 4 {
+@@ -1701,6 +1715,10 @@
+     ("$ir.array_fill", _) -> by_runtime(FN_ARRAY_FILL)
+     ("$ir.array_zero", [_]) -> by_runtime(FN_ARRAY_ZERO)
+     ("$ir.array_slice", [_, _, _]) -> by_runtime(FN_ARRAY_SLICE)
++    ("$ir.concat_parts", [list]) -> short_concat(list) match {
++      Some(parts) -> gen_join(env, g, parts, want, last)
++      None        -> by_runtime(FN_CONCAT_PARTS)
++    }
+     ("$ir.array_copy", _) -> by_runtime(FN_ARRAY_COPY)
+     ("String.concat", _) -> by_runtime(FN_CONCAT)
+     ("Std.Bytes.concat", _) -> by_runtime(FN_CONCAT)
+--- a/src/wasm_facts.emel
++++ b/src/wasm_facts.emel
+@@ -551,6 +551,7 @@
+     "$ir.array_fill"           -> True
+     "$ir.array_zero"           -> True
+     "$ir.array_slice"          -> True
++    "$ir.concat_parts"         -> True
+     "$ir.array_copy"           -> True
+     "$ir.array_set"            -> True
+     "Std.Process.arg_at"       -> True
+--- a/src/wasm_kinds.emel
++++ b/src/wasm_kinds.emel
+@@ -251,6 +251,7 @@
+     "$ir.array_fill"             -> Signature([Word, Small], Word)
+     "$ir.array_zero"             -> Signature([Small], Word)
+     "$ir.array_slice"            -> Signature([Word, Small, Small], Word)
++    "$ir.concat_parts"           -> Signature([Word], Word)
+     "$ir.array_copy"             -> Signature([Word], Word)
+     "$ir.share"                  -> Signature([Word], Word)
+     "$ir.share_if"               -> Signature([Address, Word], Word)
+--- a/src/wasm_runtime.emel
++++ b/src/wasm_runtime.emel
+@@ -46,6 +46,7 @@
+   FN_ARRAY_COPY,
+   FN_ARRAY_ZERO,
+   FN_ARRAY_SLICE,
++  FN_CONCAT_PARTS,
+   FN_COLLECT,
+   FN_COMPARE,
+   FN_CONST_FAILED,
+@@ -183,6 +184,7 @@
+   ("const_failed", "cell:i32 prefix:i64 -> | v:i64", CONST_FAILED),
+   ("array_zero", "n:i32 -> i64 | p:i32", ARRAY_ZERO),
+   ("array_slice", "a:i64 lo:i32 hi:i32 -> i64 | p:i32 n:i32", ARRAY_SLICE),
++  ("concat_parts", "list:i64 -> i64 | c:i32 p:i32 at:i32 total:i64", CONCAT_PARTS),
+   # Only for the routines themselves.
+   ("ensure", "to:i32 -> i32 | need:i32 have:i32 step:i32", ENSURE),
+   ("taken", "size:i32 ->", TAKEN),
+@@ -707,6 +709,30 @@
+   p word
+ """
+ 
++## The verified total fits before narrowing. Keep the tagged list across take.
++const CONCAT_PARTS = """
++  list wrap c=
++  loop:count
++    c if
++      total c i32@8 i32@4 wide +L total=
++      c i32@16 c=
++      br:count
++    end
++  end
++  total wrap 15 + -8 & list 0L 0L 0L take() p:= -1 i32!0
++  p total wrap i32!4
++  p 8 + at=
++  list wrap c=
++  loop:copy
++    c if
++      at c i32@8 8 + c i32@8 i32@4 copy_bytes() at=
++      c i32@16 c=
++      br:copy
++    end
++  end
++  p word
++"""
++
+ const JOIN = """
+   a wrap i32@4 wide b wrap i32@4 wide +L c wrap i32@4 wide +L d wrap i32@4 wide +L
+   a b c d new_text() p=
+@@ -975,6 +1001,7 @@
+   assert number("array_copy") == Some(FN_ARRAY_COPY)
+   assert number("array_zero") == Some(FN_ARRAY_ZERO)
+   assert number("array_slice") == Some(FN_ARRAY_SLICE)
++  assert number("concat_parts") == Some(FN_CONCAT_PARTS)
+   assert number("write") == Some(FN_WRITE)
+   assert number("div_zero") == Some(FN_DIV_ZERO)
+   assert number("const_failed") == Some(FN_CONST_FAILED)

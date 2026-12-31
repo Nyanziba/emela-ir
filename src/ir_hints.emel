@@ -51,14 +51,36 @@ fn hints_of(f: CoreFn) -> List[OptRemark] {
     []
   } else {
     origins = origins_of(f.body)
-    copies = List.fold(loops, from: [], f: |acc, l| {
-      View(l.turn, l.carried, origins) |> copies_in(l.next) |> Option.or([]) |> joined(acc)
+    (copies, binding) = List.fold(loops, from: ([], None), f: |(acc, binding), l| {
+      more = View(l.turn, l.carried, origins) |> copies_in(l.next) |> Option.or([])
+      # Core has local numbers, not source names. Keep the first affected loop binding.
+      cause = if Option.is_none(binding) && List.any(more, |c| c == "Std.Array.set") {
+        Some("Local(#{l.carried})")
+      } else { binding }
+      (joined(more, acc), cause)
     })
-    List.fold(copies, from: [], f: |acc, callee| {
+    initial = if List.any(loops, |l| reads_length(l.turn)) {
+      [OptRemark(IrMeta.Stage1, ApiHint, "IrHints", f.name, "String.length", "string_length_in_loop",
+        "Hoist invariant grapheme counts. Use String.byte_size only if you need bytes", None, None, None)]
+    } else { [] }
+    List.fold(copies, from: initial, f: |acc, callee| {
       (kind, reason_code, suggestion) = advice(callee)
-      r = OptRemark(kind:, pass: "IrHints", fn_symbol: f.name, callee:, reason_code:, suggestion:, loop_budget: None)
+      stage = if kind == CopyInserted { IrMeta.Stage2 } else { IrMeta.Stage1 }
+      cause_binding = if kind == CopyInserted { binding } else { None }
+      r = OptRemark(stage:, cause_binding:, kind:, pass: "IrHints", fn_symbol: f.name, callee:, reason_code:, suggestion:, loop_budget: None, policy_preset: None)
       IrMeta.with_remark(acc, r)
     })
+  }
+}
+
+fn reads_length(e: Core) -> Bool {
+  loop go(work: [e]) {
+    work match {
+      [] -> False
+      [CallFn("String.length", _, [_], _), ..] -> True
+      [Closure(..), ..rest] -> go(rest)
+      [x, ..rest] -> go(Core.fold_parts(x, from: rest, f: |xs, part| [part, ..xs]))
+    }
   }
 }
 
@@ -406,6 +428,14 @@ const SET = ("Std.Array.set", "array_set_in_loop")
 const APPEND = ("String.append", "append_in_loop")
 
 @test
+fn grapheme_hints_are_for_loop_bodies_only() {
+  size = call("String.length", [Local(0)])
+  assert hints_in(size) == []
+  assert hints_in(turn(next(size))) == [("String.length", "string_length_in_loop")]
+  assert hints_in(turn(next(call("String.byte_size", [Local(0)])))) == []
+}
+
+@test
 fn a_text_that_goes_into_the_next_turn_should_not_grow() {
   assert hints_in(turn(next(longer(Local(2))))) == [APPEND]
   assert hints_in(turn(next(Join([Str(","), Local(2)])))) == [APPEND]
@@ -452,6 +482,8 @@ fn a_changed_array_is_only_copied_if_something_still_uses_the_old_one() {
   assert hints_in(after(read(Local(3)))) == []
   assert hints_in(after(read(Local(2)))) == [SET]
   # Another name, with and without a use of the first one.
+  f = CoreFn("Main.f", [], [0], after(Local(2)), False, Table.empty())
+  assert List.any(hints_of(f), |r| r.stage == IrMeta.Stage2 && r.cause_binding == Some("Local(2)"))
   alias = |later| turn(Let(4, Local(2), Let(3, set(Local(4)), Seq(later, next(Local(3))))))
   assert hints_in(alias(Num(0))) == []
   assert hints_in(alias(read(Local(2)))) == [SET]

@@ -1,0 +1,134 @@
+--- a/src/arm_prims.emel
++++ b/src/arm_prims.emel
+@@ -258,6 +258,7 @@
+     ("$ir.array_copy", one(Routine("array_copy"))),
+     ("$ir.array_zero", one(Routine("array_zero"))),
+     ("$ir.array_slice", three(Routine("array_slice"))),
++    ("$ir.array_same", two(Routine("array_same"))),
+     ("$ir.array_fill", two(Routine("array_fill"))),
+   ]
+ }
+--- a/src/runtime.emel
++++ b/src/runtime.emel
+@@ -75,6 +75,7 @@
+     ("array", ARRAY),
+     ("array_zero", ARRAY_ZERO),
+     ("array_slice", ARRAY_SLICE),
++    ("array_same", ARRAY_SAME),
+     ("array_fill", ARRAY_FILL),
+     ("array_copy", ARRAY_COPY),
+     ("from_cstr", FROM_CSTR),
+@@ -1267,6 +1268,56 @@
+     leave
+   """
+ 
++## Only the high 32 bits hold the length. The share flag can differ.
++const ARRAY_SAME = """
++    ldrw x2 x0 1
++    ldrw x3 x1 1
++    cmp x2 x3
++    if ne different
++    ifzero x2 same
++    cmp x0 x1
++    if eq same
++    addi x0 x0 8
++    addi x1 x1 8
++    cmpi x2 4
++    if lo tail
++  block:
++    ldrpost x3 x0 8
++    ldrpost x4 x1 8
++    eor x3 x3 x4
++    ldrpost x4 x0 8
++    ldrpost x5 x1 8
++    eor x4 x4 x5
++    orr x3 x3 x4
++    ldrpost x4 x0 8
++    ldrpost x5 x1 8
++    eor x4 x4 x5
++    orr x3 x3 x4
++    ldrpost x4 x0 8
++    ldrpost x5 x1 8
++    eor x4 x4 x5
++    orr x3 x3 x4
++    ifnotzero x3 different
++    subi x2 x2 4
++    cmpi x2 4
++    if hs block
++  tail:
++    ifzero x2 same
++  item:
++    ldrpost x3 x0 8
++    ldrpost x4 x1 8
++    cmp x3 x4
++    if ne different
++    subi x2 x2 1
++    ifnotzero x2 item
++  same:
++    int x0 1
++    ret
++  different:
++    int x0 0
++    ret
++  """
++
+ ## A fresh array of x0 zero words. The IR proved a positive count and a bounded byte size.
+ const ARRAY_ZERO = """
+     enter 2
+--- a/src/x64_low.emel
++++ b/src/x64_low.emel
+@@ -861,6 +861,7 @@
+     ("$ir.share_if", Words(ShareIf)),
+     ("$ir.array_zero", Routine("array_zero")),
+     ("$ir.array_slice", Routine("array_slice")),
++    ("$ir.array_same", Routine("array_same")),
+     ("$ir.array_fill", Routine("array_fill")),
+     ("$ir.array_copy", Routine("array_copy")),
+     ("UInt.+", Two(Add, WORD)),
+--- a/src/x64_runtime.emel
++++ b/src/x64_runtime.emel
+@@ -161,6 +161,7 @@
+     written("array", array_code()),
+     written("array_zero", array_zero_code()),
+     written("array_slice", array_slice_code()),
++    written("array_same", array_same_code()),
+     written("array_fill", array_fill_code()),
+     written("array_copy", array_copy_code()),
+     written("from_cstr", from_cstr_code()),
+@@ -1207,6 +1208,36 @@
+   ]
+ }
+ 
++## Only the high 32 bits hold the length. The share flag can differ.
++fn array_same_code() -> List[Ins] {
++  l_true = 1
++  l_false = 2
++  [
++    load32(R8, RAX, 4),
++    load32(R9, RCX, 4),
++    cmp32_rr(R8, R9),
++    Jcc(CC_NE, l_false),
++    cmp32_ri(R8, 0),
++    Jcc(CC_E, l_true),
++    cmp64_rr(RAX, RCX),
++    Jcc(CC_E, l_true),
++    mov_rr(RSI, RAX),
++    add64_ri(RSI, 8),
++    mov_rr(RDI, RCX),
++    add64_ri(RDI, 8),
++    mov_rr(RCX, R8),
++    # cld; repe cmpsq. RCX was positive, so the last comparison set ZF.
++    Raw([0xFC, 0xF3, 0x48, 0xA7]),
++    Jcc(CC_NE, l_false),
++    Mark(l_true),
++    load_int(RAX, 1),
++    ret(),
++    Mark(l_false),
++    load_int(RAX, 0),
++    ret(),
++  ]
++}
++
+ ## A fresh array of rax zero words. No interior pointer is live across allocation.
+ fn array_zero_code() -> List[Ins] {
+   [

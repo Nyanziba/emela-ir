@@ -1,0 +1,152 @@
+--- a/src/arm_prims.emel
++++ b/src/arm_prims.emel
+@@ -260,6 +260,7 @@
+     ("$ir.array_slice", three(Routine("array_slice"))),
+     ("$ir.array_same", two(Routine("array_same"))),
+     ("$ir.array_scan", two(Routine("array_scan"))),
++    ("$ir.concat_parts", one(Routine("concat_parts"))),
+     ("$ir.array_fill", two(Routine("array_fill"))),
+   ]
+ }
+--- a/src/runtime.emel
++++ b/src/runtime.emel
+@@ -77,6 +77,7 @@
+     ("array_slice", ARRAY_SLICE),
+     ("array_same", ARRAY_SAME),
+     ("array_scan", ARRAY_SCAN),
++    ("concat_parts", CONCAT_PARTS),
+     ("array_fill", ARRAY_FILL),
+     ("array_copy", ARRAY_COPY),
+     ("from_cstr", FROM_CSTR),
+@@ -1010,8 +1011,7 @@
+ 
+ ## The strings of the list x0, joined.
+ ##
+-## The parts of a string are copied a word at a time: up to 7 bytes more are written, which are
+-## overwritten by the next part, or are free.
++## Copy only complete words, then the remaining bytes of each part.
+ const CONCAT = """
+     enter 2
+     str x0 sp 0
+@@ -1042,19 +1042,27 @@
+     ldr x5 x5 2
+     ldrw x3 x1 1
+     addi x1 x1 8
+-    add x4 x0 x3
+-  copy:
+-    cmp x0 x4
+-    if hs copied
++  words:
++    cmpi x3 8
++    if lo bytes
+     ldrpost x2 x1 8
+     strpost x2 x0 8
+-    goto copy
+-  copied:
+-    mov x0 x4
+-    goto part
++    subi x3 x3 8
++    goto words
++  bytes:
++    ifzero x3 part
++    ldrbpost x2 x1 1
++    strbpost x2 x0 1
++    subi x3 x3 1
++    goto bytes
+   end:
+     ldr x0 sp 1
+     leave
++  """
++
++## The proved list has the same representation and uses the same rooted frame.
++const CONCAT_PARTS = """
++    jump concat
+   """
+ 
+ ## The bytes of x0 from x1 up to but excluding x2. The caller has checked the range.
+--- a/src/x64_low.emel
++++ b/src/x64_low.emel
+@@ -863,6 +863,7 @@
+     ("$ir.array_slice", Routine("array_slice")),
+     ("$ir.array_same", Routine("array_same")),
+     ("$ir.array_scan", Routine("array_scan")),
++    ("$ir.concat_parts", Routine("concat_parts")),
+     ("$ir.array_fill", Routine("array_fill")),
+     ("$ir.array_copy", Routine("array_copy")),
+     ("UInt.+", Two(Add, WORD)),
+--- a/src/x64_runtime.emel
++++ b/src/x64_runtime.emel
+@@ -163,6 +163,7 @@
+     written("array_slice", array_slice_code()),
+     written("array_same", array_same_code()),
+     written("array_scan", array_scan_code()),
++    written("concat_parts", concat_parts_code()),
+     written("array_fill", array_fill_code()),
+     written("array_copy", array_copy_code()),
+     written("from_cstr", from_cstr_code()),
+@@ -877,8 +878,8 @@
+   l_size = 0
+   l_sized = 1
+   l_part = 2
+-  l_copy = 3
+-  l_copied = 4
++  l_words = 3
++  l_bytes = 4
+   l_end = 5
+   [
+     sub64_ri(RSP, 16),
+@@ -910,28 +911,38 @@
+     Mark(l_part),
+     test64_rr(R8, R8),
+     Jcc(CC_E, l_end),
+-    load64(RCX, R8, 8),
++    load64(RSI, R8, 8),
+     load64(R8, R8, 16),
+-    load32(RDX, RCX, 4),
+-    add64_ri(RCX, 8),
+-    mov_rr(RSI, RAX),
+-    add64_rr(RSI, RDX),
+-    Mark(l_copy),
+-    cmp64_rr(RAX, RSI),
+-    Jcc(CC_AE, l_copied),
+-    load64(RDI, RCX, 0),
+-    add64_ri(RCX, 8),
+-    store64(RAX, 0, RDI),
+-    add64_ri(RAX, 8),
+-    Jmp(l_copy),
+-    Mark(l_copied),
+-    mov_rr(RAX, RSI),
+-    Jmp(l_part),
++    load32(RDX, RSI, 4),
++    add64_ri(RSI, 8),
++    Mark(l_words),
++    cmp64_ri(RDX, 8),
++    Jcc(CC_B, l_bytes),
++    load64(RCX, RSI, 0),
++    add64_ri(RSI, 8),
++    store64(RAX, 0, RCX),
++    add64_ri(RAX, 8),
++    sub64_ri(RDX, 8),
++    Jmp(l_words),
++    Mark(l_bytes),
++    test64_rr(RDX, RDX),
++    Jcc(CC_E, l_part),
++    load8(RCX, RSI, 0),
++    add64_ri(RSI, 1),
++    store8(RAX, 0, RCX),
++    add64_ri(RAX, 1),
++    sub64_ri(RDX, 1),
++    Jmp(l_bytes),
+     Mark(l_end),
+     load64(RAX, RSP, 8),
+     add64_ri(RSP, 16),
+     ret(),
+   ]
++}
++
++## Tail-call the exact copy with the list still in rax.
++fn concat_parts_code() -> List[Ins] {
++  [JumpTo("concat")]
+ }
+ 
+ ## Bytes of rax from rcx up to rdx.

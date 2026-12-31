@@ -1,0 +1,151 @@
+--- a/src/arm_prims.emel
++++ b/src/arm_prims.emel
+@@ -260,6 +260,13 @@
+     ("$ir.array_slice", three(Routine("array_slice"))),
+     ("$ir.array_same", two(Routine("array_same"))),
+     ("$ir.array_scan", two(Routine("array_scan"))),
++    ("$ir.dense_sum32", two(Routine("dense_sum32"))),
++    ("$ir.dense_and32", two(Routine("dense_and32"))),
++    ("$ir.dense_or32", two(Routine("dense_or32"))),
++    ("$ir.dense_xor32", two(Routine("dense_xor32"))),
++    ("$ir.dense_copy_words", two(Routine("dense_copy_words"))),
++    ("$ir.dense_inc32", two(Routine("dense_inc32"))),
++    ("$ir.dense_not_bool", two(Routine("dense_not_bool"))),
+     ("$ir.concat_parts", one(Routine("concat_parts"))),
+     ("$ir.array_fill", two(Routine("array_fill"))),
+   ]
+--- a/src/runtime.emel
++++ b/src/runtime.emel
+@@ -102,6 +102,13 @@
+     ),
+     [
+       Routine("collect_keep", collect_keep_code()),
++      Routine("dense_sum32", dense_reduce(Aarch.add_w, 0)),
++      Routine("dense_and32", dense_reduce(Aarch.and_w, -1)),
++      Routine("dense_or32", dense_reduce(Aarch.orr_w, 0)),
++      Routine("dense_xor32", dense_reduce(Aarch.eor_w, 0)),
++      Routine("dense_copy_words", dense_map(|_| [])),
++      Routine("dense_inc32", dense_map(|r| [Aarch.add_wi(r, r, 1)])),
++      Routine("dense_not_bool", dense_map(|r| [Aarch.eor_w(r, r, 5)])),
+       Routine("current_const", current_const_code()),
+       Routine("throw_defect", throw_defect_code()),
+       Routine("prepend_const_name", prepend_const_name_code()),
+@@ -1799,3 +1806,44 @@
+     text x0 division by zero
+     jump Prelude.panic
+   """
++
++# Leaf only. The caller keeps src live through the original fresh array_fill.
++# x0 walks the input, x1 is the accumulator or unmodified destination base.
++fn dense_reduce(op: fn(Int, Int, Int) -> Ins, unit: Int) -> List[Ins] {
++  List.flatten([
++    [Aarch.ldr_w(2, 0, 1), Aarch.IfZero(2, 4)],
++    Aarch.load_int(4, unit),
++    [
++      Aarch.mov_w(5, 4), Aarch.mov_w(6, 4), Aarch.mov_w(7, 4),
++      Aarch.Mark(1), Aarch.cmp_i(2, 4), Aarch.GotoIf(Aarch.LO, 2),
++      Aarch.ldr(8, 0, 1), Aarch.ldr(9, 0, 2), Aarch.ldr(10, 0, 3), Aarch.ldr(11, 0, 4),
++      op(4, 4, 8), op(5, 5, 9), op(6, 6, 10), op(7, 7, 11),
++      Aarch.add_i(0, 0, 32), Aarch.sub_i(2, 2, 4), Aarch.Goto(1),
++      Aarch.Mark(2), op(4, 4, 5), op(6, 6, 7), op(4, 4, 6), op(1, 1, 4),
++      Aarch.Mark(3), Aarch.IfZero(2, 4),
++      Aarch.ldr(8, 0, 1), op(1, 1, 8),
++      Aarch.add_i(0, 0, 8), Aarch.sub_i(2, 2, 1), Aarch.Goto(3),
++      Aarch.Mark(4), Aarch.mov_w(0, 1), Aarch.ret(),
++    ],
++  ])
++}
++
++fn dense_map(transform: fn(Int) -> List[Ins]) -> List[Ins] {
++  lane = |i| List.flatten([[Aarch.ldr(4, 0, i)], transform(4), [Aarch.str(4, 3, i)]])
++  List.flatten([
++    [
++      Aarch.ldr_w(2, 0, 1), Aarch.mov(3, 1), Aarch.movz(5, 1, 0),
++      Aarch.Mark(1), Aarch.cmp_i(2, 4), Aarch.GotoIf(Aarch.LO, 2),
++    ],
++    lane(1), lane(2), lane(3), lane(4),
++    [
++      Aarch.add_i(0, 0, 32), Aarch.add_i(3, 3, 32), Aarch.sub_i(2, 2, 4), Aarch.Goto(1),
++      Aarch.Mark(2), Aarch.IfZero(2, 3),
++    ],
++    lane(1),
++    [
++      Aarch.add_i(0, 0, 8), Aarch.add_i(3, 3, 8), Aarch.sub_i(2, 2, 1), Aarch.Goto(2),
++      Aarch.Mark(3), Aarch.mov(0, 1), Aarch.ret(),
++    ],
++  ])
++}
+--- a/src/x64_low.emel
++++ b/src/x64_low.emel
+@@ -863,6 +863,13 @@
+     ("$ir.array_slice", Routine("array_slice")),
+     ("$ir.array_same", Routine("array_same")),
+     ("$ir.array_scan", Routine("array_scan")),
++    ("$ir.dense_sum32", Routine("dense_sum32")),
++    ("$ir.dense_and32", Routine("dense_and32")),
++    ("$ir.dense_or32", Routine("dense_or32")),
++    ("$ir.dense_xor32", Routine("dense_xor32")),
++    ("$ir.dense_copy_words", Routine("dense_copy_words")),
++    ("$ir.dense_inc32", Routine("dense_inc32")),
++    ("$ir.dense_not_bool", Routine("dense_not_bool")),
+     ("$ir.concat_parts", Routine("concat_parts")),
+     ("$ir.array_fill", Routine("array_fill")),
+     ("$ir.array_copy", Routine("array_copy")),
+--- a/src/x64_runtime.emel
++++ b/src/x64_runtime.emel
+@@ -163,6 +163,13 @@
+     written("array_slice", array_slice_code()),
+     written("array_same", array_same_code()),
+     written("array_scan", array_scan_code()),
++    written("dense_sum32", dense_reduce(Amd64.ADD, 0)),
++    written("dense_and32", dense_reduce(Amd64.AND, -1)),
++    written("dense_or32", dense_reduce(Amd64.OR, 0)),
++    written("dense_xor32", dense_reduce(Amd64.XOR, 0)),
++    written("dense_copy_words", dense_map([])),
++    written("dense_inc32", dense_map([Amd64.add32_ri(R8, 1)])),
++    written("dense_not_bool", dense_map([Amd64.ri(Amd64.XOR_I, False, R8, 1)])),
+     written("concat_parts", concat_parts_code()),
+     written("array_fill", array_fill_code()),
+     written("array_copy", array_copy_code()),
+@@ -1791,4 +1798,41 @@
+ 
+ fn divided_code() -> List[Ins] {
+   [text_at(RAX, "division by zero"), JumpTo("Prelude.panic")]
++}
++
++# No safepoint. Displacements include the header. Every arithmetic write is r32.
++fn dense_reduce(op: Int, unit: Int) -> List[Ins] {
++  combine = |d, s| Amd64.rr(op, d, s)
++  [
++    load32(RDX, RAX, 4),
++    load_int(R8, unit), load_int(R9, unit), load_int(R10, unit), load_int(R11, unit),
++    Mark(1), Amd64.cmp32_ri(RDX, 4), Jcc(CC_B, 2),
++    load32(RSI, RAX, 8), combine(R8, RSI),
++    load32(RSI, RAX, 16), combine(R9, RSI),
++    load32(RSI, RAX, 24), combine(R10, RSI),
++    load32(RSI, RAX, 32), combine(R11, RSI),
++    add64_ri(RAX, 32), sub64_ri(RDX, 4), Jmp(1),
++    Mark(2), combine(R8, R9), combine(R10, R11), combine(R8, R10), combine(RCX, R8),
++    Mark(3), Amd64.cmp32_ri(RDX, 0), Jcc(CC_E, 4),
++    load32(RSI, RAX, 8), combine(RCX, RSI),
++    add64_ri(RAX, 8), sub64_ri(RDX, 1), Jmp(3),
++    Mark(4), Amd64.mov32_rr(RAX, RCX), ret(),
++  ]
+ }
++
++fn dense_map(transform: List[Ins]) -> List[Ins] {
++  lane = |offset| List.flatten([[load64(R8, RAX, offset)], transform, [store64(RDI, offset, R8)]])
++  List.flatten([
++    [load32(RDX, RAX, 4), mov_rr(RDI, RCX), Mark(1), Amd64.cmp32_ri(RDX, 4), Jcc(CC_B, 2)],
++    lane(8), lane(16), lane(24), lane(32),
++    [
++      add64_ri(RAX, 32), add64_ri(RDI, 32), sub64_ri(RDX, 4), Jmp(1),
++      Mark(2), Amd64.cmp32_ri(RDX, 0), Jcc(CC_E, 3),
++    ],
++    lane(8),
++    [
++      add64_ri(RAX, 8), add64_ri(RDI, 8), sub64_ri(RDX, 1), Jmp(2),
++      Mark(3), mov_rr(RAX, RCX), ret(),
++    ],
++  ])
++}

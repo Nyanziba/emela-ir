@@ -55,7 +55,11 @@ import Table.{Table}
 import Target.{Js, MacOsArm64, Target, Wasm}
 
 pub fn inline(program: Program, policy: Policy, target: Target, entry: String) -> Program {
-  if policy.optimize { inline_all(program, policy.inline_limits, target, entry) } else { program }
+  preserving(program, policy, target, entry, |_| False)
+}
+
+pub fn preserving(program: Program, policy: Policy, target: Target, entry: String, keep: fn(CoreFn) -> Bool) -> Program {
+  if policy.optimize { inline_all(program, policy.inline_limits, target, entry, keep) } else { program }
 }
 
 ## The limits in a function that calls itself. The engines that run js and wasm have a small stack,
@@ -195,7 +199,7 @@ fn names_in(
 
 # ---- All functions ----
 
-fn inline_all(program: Program, limits: Limits, target: Target, entry: String) -> Program {
+fn inline_all(program: Program, limits: Limits, target: Target, entry: String, keep: fn(CoreFn) -> Bool) -> Program {
   order = order_of(
     program,
     [
@@ -213,6 +217,7 @@ fn inline_all(program: Program, limits: Limits, target: Target, entry: String) -
   (program, _) = List.fold(order.names, from: (program, cx), f: |acc, name| {
     (program, cx) = acc
     (Table.get(program.functions, name), Table.get(order.surveys, name)) match {
+      (Some(f), Some(_)) where keep(f) -> acc
       (Some(f), Some(s)) -> {
         is_cyclic = Table.contains(order.cyclic, name)
         is_taken_apart = takes_apart && is_cyclic && SelfRec.is_candidate(f)
@@ -355,13 +360,13 @@ fn has_chance(cx: Context, s: Survey) -> Bool {
 }
 
 fn reads_in(f: CoreFn, s: Survey) -> Int {
-  if s.has_unchecked { IrProof.search(f.body).reads } else { 0 }
+  if s.has_unchecked { IrProof.search(f.params, f.body).reads } else { 0 }
 }
 
 ## The number of the reads without a proof in `g`, or -1 if something needs one that had it in `f`.
 fn reads_after(f: CoreFn, g: CoreFn, target: Target) -> Int {
-  after = IrProof.search_for(g.body, target)
-  if !List.is_empty(after.wrong) || after.reads > 0 && after.reads > IrProof.search(f.body).reads {
+  after = IrProof.search_for(g.params, g.body, target)
+  if !List.is_empty(after.wrong) || after.reads > 0 && after.reads > IrProof.search(f.params, f.body).reads {
     -1
   } else {
     after.reads

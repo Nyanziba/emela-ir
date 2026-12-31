@@ -90,6 +90,8 @@ fn checked_problems(
   List.flatten([
     problems_of_all(source.functions, optimized.functions, meta),
     problems_of_all(source.consts, optimized.consts, meta),
+    IrFacts.empty_table_problems(facts),
+    if IrFacts.value_boundary(facts, meta) { [] } else { ["invalid value fact counters"] },
     IrFacts.problems(source, meta, facts),
   ])
 }
@@ -677,4 +679,17 @@ fn adopted_contracts_require_live_evidence_at_the_verification_boundary() {
   assert checked_problems(source, source, meta, IrFacts.empty()) != []
   stale = IrFacts.invalidate(facts, "String.append")
   assert checked_problems(source, source, meta, stale) != []
+}
+
+@test
+fn empty_facts_cannot_back_an_adopted_plan_or_forged_op() {
+  source = program_of(Num(0))
+  rejects = |program, meta| {
+    result = Some(verify_with_facts(source, program, meta, IrFacts.empty())) escape {
+      VerifyError(_) -> None
+    }
+    Option.is_none(result)
+  }
+  assert rejects(source, with_plan("Main.f", StringAppend, Adopted))
+  assert rejects(program_of(Prim("$ir.array_zero", [Num(4), Num(0)])), ProgramMeta(Table.empty()))
 }
